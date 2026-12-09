@@ -1,0 +1,357 @@
+name: Patched NuvioTV build
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream NuvioTV release tag to build (default: latest non-draft upstream release)"
+        required: false
+        type: string
+      patch_rev:
+        description: "Patch revision to stamp into versionCode (default: patches/REVISION, else 1)"
+        required: false
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    name: Build patched NuvioTV release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this patch repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target upstream tag
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_REPO: NuvioMedia/NuvioTV
+          DISPATCH_TAG: ${{ inputs.upstream_tag }}
+          DISPATCH_PATCH_REV: ${{ inputs.patch_rev }}
+        run: |
+          set -euo pipefail
+
+          # (a) target tag: the dispatched input, else the latest NON-DRAFT upstream
+          #     release (prereleases included -- our releases mirror the upstream flags)
+          force=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ -n "$DISPATCH_TAG" ] || [ -n "$DISPATCH_PATCH_REV" ]; }; then
+            force=1
+          fi
+
+          tag="$DISPATCH_TAG"
+          if [ -z "$tag" ]; then
+            echo "No tag dispatched: resolving latest non-draft release of $UPSTREAM_REPO (prereleases included)"
+            tag="$(gh api "repos/$UPSTREAM_REPO/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name' | sort -V | tail -n 1)"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No non-draft release found upstream; nothing to do" >&2
+            exit 1
+          fi
+
+          prerelease="$(gh api "repos/$UPSTREAM_REPO/releases/tags/$tag" --jq '.prerelease' 2>/dev/null || true)"
+          if [ "$prerelease" != "true" ]; then
+            prerelease=false
+          fi
+
+          # (b) skip if this repo already released that tag, unless a dispatch input forces a rebuild
+          skip=0
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$force" = "1" ]; then
+              echo "Release $tag already exists here; dispatch inputs force a rebuild."
+            else
+              echo "Release $tag already exists here; skipping."
+              skip=1
+            fi
+          fi
+
+          # patch revision: dispatch input -> patches/REVISION -> 1
+          patch_rev="$DISPATCH_PATCH_REV"
+          if [ -z "$patch_rev" ]; then
+            patch_rev="$(tr -d '[:space:]' < patches/REVISION || true)"
+          fi
+          if [ -z "$patch_rev" ]; then
+            patch_rev=1
+          fi
+
+          echo "tag=$tag"               >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"             >> "$GITHUB_OUTPUT"
+          echo "patch_rev=$patch_rev"   >> "$GITHUB_OUTPUT"
+
+      - name: Clone NuvioTV at the target tag
+        if: steps.resolve.outputs.skip != '1'
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" https://github.com/NuvioMedia/NuvioTV.git NuvioTV
+
+      - name: Parse upstream versionCode (before the patches rewrite that line)
+        if: steps.resolve.outputs.skip != '1'
+        id: upstream
+        working-directory: NuvioTV
+        shell: bash
+        env:
+          PATCH_REV: ${{ steps.resolve.outputs.patch_rev }}
+        run: |
+          set -euo pipefail
+          # upstream line: versionCode = 1085
+          upstream_vc="$(sed -n 's/.*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$upstream_vc" ]; then
+            echo "Could not parse versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          patch_vc=$((upstream_vc * 100 + PATCH_REV))
+          echo "upstream versionCode: $upstream_vc"
+          echo "patch revision:       $PATCH_REV"
+          echo "patched versionCode:  $patch_vc"
+          {
+            echo "upstream_vc=$upstream_vc"
+            echo "patch_vc=$patch_vc"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Apply the patch series (git am --3way)
+        if: steps.resolve.outputs.skip != '1'
+        id: apply
+        working-directory: NuvioTV
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          patch_files=("$GITHUB_WORKSPACE"/patches/*.patch)
+          if [ "${#patch_files[@]}" -eq 0 ]; then
+            echo "No .patch files found under patches/" >&2
+            exit 1
+          fi
+          echo "Applying ${#patch_files[@]} patch(es) in lexical order:"
+          printf '  %s\n' "${patch_files[@]}"
+
+          git config user.name  "tvp-patch-bot"
+          git config user.email "tvp-patch-bot@users.noreply.github.com"
+
+          am_log="$RUNNER_TEMP/am.log"
+          if ! git am --3way "${patch_files[@]}" >"$am_log" 2>&1; then
+            git am --abort >/dev/null 2>&1 || true
+            cat "$am_log"
+            {
+              echo "The patch series failed to apply onto NuvioTV tag \`$TAG\`."
+              echo
+              echo "This is the designed outcome of upstream drift: the last good release"
+              echo "stays published and the installed old build keeps working. Rebase the"
+              echo "series in patches/, bump patches/REVISION, and re-dispatch."
+              echo
+              echo '<details><summary>git am --3way output</summary>'
+              echo
+              echo '```'
+              cat "$am_log"
+              echo '```'
+              echo
+              echo '</details>'
+            } > "$RUNNER_TEMP/issue-body.md"
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Patch application failed for $TAG" \
+              --body-file "$RUNNER_TEMP/issue-body.md" || true
+            echo "reported=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "reported=false" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17 (temurin) with Gradle caching
+        if: steps.resolve.outputs.skip != '1'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        if: steps.resolve.outputs.skip != '1'
+        uses: android-actions/setup-android@v3
+
+      - name: Generate local.properties and local.dev.properties
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioTV
+        shell: bash
+        env:
+          INTRODB_API_URL: ${{ vars.INTRODB_API_URL }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          SIMKL_APP_NAME: ${{ vars.SIMKL_APP_NAME }}
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+        run: |
+          set -euo pipefail
+          # Upstream reads these via resolveProperty()/localProperties.getProperty() from
+          # local.properties and local.dev.properties. Real upstream credentials are
+          # gitignored there and are NOT harvested here: auth-bound services (Trakt,
+          # SimKL, Supabase account login/cloud sync) run degraded by design; IntroDB
+          # carries the skip-segment use case with its public default API URL.
+          {
+            echo "INTRODB_API_URL=${INTRODB_API_URL:-https://api.introdb.app}"
+            echo "TMDB_API_KEY=${TMDB_API_KEY:-}"
+            echo "TRAKT_CLIENT_ID=${TRAKT_CLIENT_ID:-}"
+            echo "TRAKT_CLIENT_SECRET=${TRAKT_CLIENT_SECRET:-}"
+            echo "SIMKL_CLIENT_ID=${SIMKL_CLIENT_ID:-}"
+            echo "SIMKL_APP_NAME=${SIMKL_APP_NAME:-}"
+            echo "NUVIO_SUPABASE_URL=${NUVIO_SUPABASE_URL:-}"
+            echo "NUVIO_SUPABASE_ANON_KEY=${NUVIO_SUPABASE_ANON_KEY:-}"
+            echo "NUVIO_SUPABASE_FALLBACK_URL=${NUVIO_SUPABASE_FALLBACK_URL:-}"
+          } > local.properties
+          cp local.properties local.dev.properties
+          echo "Generated local.properties + local.dev.properties (values elided):"
+          sed 's/=.*/=<elided>/' local.properties
+
+      - name: Decode the release keystore and export NUVIO_RELEASE_* overrides
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioTV
+        shell: bash
+        env:
+          NUVIO_KEYSTORE_BASE64: ${{ secrets.NUVIO_KEYSTORE_BASE64 }}
+          NUVIO_RELEASE_STORE_FILE: ${{ secrets.NUVIO_RELEASE_STORE_FILE }}
+          NUVIO_RELEASE_KEY_ALIAS: ${{ secrets.NUVIO_RELEASE_KEY_ALIAS }}
+          NUVIO_RELEASE_KEY_PASSWORD: ${{ secrets.NUVIO_RELEASE_KEY_PASSWORD }}
+          NUVIO_RELEASE_STORE_PASSWORD: ${{ secrets.NUVIO_RELEASE_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Upstream app/build.gradle.kts:123-130 signs with env("NUVIO_RELEASE_*") first,
+          # then local.properties, then the gradle defaults (alias nuviotv, passwords
+          # 815787; the signing block falls back to file("../nuviotv.jks") relative to
+          # app/ -> so decode the keystore to the clone root as nuviotv.jks).
+          printf '%s' "$NUVIO_KEYSTORE_BASE64" | base64 --decode > nuviotv.jks
+          if [ ! -s nuviotv.jks ]; then
+            echo "::warning::decoded nuviotv.jks is empty (NUVIO_KEYSTORE_BASE64 unset?) -- release signing will fail"
+          fi
+          echo "NUVIO_RELEASE_STORE_FILE=${NUVIO_RELEASE_STORE_FILE:-../nuviotv.jks}" >> "$GITHUB_ENV"
+          echo "NUVIO_RELEASE_KEY_ALIAS=${NUVIO_RELEASE_KEY_ALIAS:-nuviotv}"         >> "$GITHUB_ENV"
+          echo "NUVIO_RELEASE_KEY_PASSWORD=${NUVIO_RELEASE_KEY_PASSWORD:-815787}"     >> "$GITHUB_ENV"
+          echo "NUVIO_RELEASE_STORE_PASSWORD=${NUVIO_RELEASE_STORE_PASSWORD:-815787}" >> "$GITHUB_ENV"
+
+      - name: Build and unit-test the patched app
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioTV
+        shell: bash
+        env:
+          PATCH_VC: ${{ steps.upstream.outputs.patch_vc }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew || true
+          ./gradlew :app:testFullReleaseUnitTest :app:assembleFullRelease --stacktrace \
+            -PpatchVersionCode="$PATCH_VC" \
+            -PnuvioGithubOwner="$REPO_OWNER" \
+            -PnuvioGithubRepo=nuviotv-patches
+
+      - name: Rename APKs for AbiSelector compatibility
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioTV
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk_dir="app/build/outputs/apk/full/release"
+          shopt -s nullglob
+          apks=("$apk_dir"/*.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "No APKs found under $apk_dir" >&2
+            exit 1
+          fi
+          # AbiSelector picks the APK whose name carries the device ABI string
+          # (arm64-v8a / armeabi-v7a / x86_64 / x86); anything else must read as universal.
+          for apk in "${apks[@]}"; do
+            base="$(basename "$apk")"
+            case "$base" in
+              *arm64-v8a*|*armeabi-v7a*|*x86_64*|*x86*|*universal*)
+                echo "ok (AbiSelector-compatible): $base"
+                ;;
+              *)
+                renamed="$apk_dir/${base%.apk}-universal.apk"
+                mv "$apk" "$renamed"
+                echo "renamed: $base -> ${renamed##*/}"
+                ;;
+            esac
+          done
+          ls -l "$apk_dir"
+
+      - name: Publish the patched release under the exact upstream tag
+        if: steps.resolve.outputs.skip != '1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+          PATCH_REV: ${{ steps.resolve.outputs.patch_rev }}
+          UPSTREAM_VC: ${{ steps.upstream.outputs.upstream_vc }}
+          PATCH_VC: ${{ steps.upstream.outputs.patch_vc }}
+        run: |
+          set -euo pipefail
+          # Re-running a tag rebuilds the release in place: drop any existing one first.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists here; deleting and recreating in place."
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          fi
+          args=(--title "$TAG (patched)")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)   # mirror the upstream release flag
+          fi
+          {
+            echo "Patched build of NuvioTV release $TAG."
+            echo
+            echo "- Upstream versionCode: $UPSTREAM_VC"
+            echo "- Patch revision: $PATCH_REV (see patches/REVISION)"
+            echo "- Patched versionCode: $PATCH_VC (= upstream versionCode x 100 + patch revision)"
+            echo "- Patches applied (in order):"
+            for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+              echo "  - $(basename "$p")"
+            done
+            echo
+            echo "Release tags mirror upstream tags exactly so the in-app updater keeps working."
+            echo "Re-running a tag rebuilds this release in place: re-install manually."
+            echo "The patched build installs beside the official app (applicationIdSuffix .tvp)."
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" "${args[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            NuvioTV/app/build/outputs/apk/full/release/*.apk
+
+      - name: Report the failure as an issue (deduped against the git-am issue)
+        if: failure() && steps.apply.outputs.reported != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -uo pipefail
+          tag="${TAG:-unknown}"
+          title="Patch build failed for $tag"
+          # do not stack issues across failed runs
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title $title" --json number --jq '.[0].number // empty' || true)"
+          if [ -n "$existing" ]; then
+            echo "Issue #$existing already tracks this failure; not filing a duplicate."
+            exit 0
+          fi
+          {
+            echo "The patched NuvioTV build pipeline failed (upstream tag: \`$tag\`)."
+            echo
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "The last good release stays published and the installed old build keeps"
+            echo "working -- that is the designed outcome. Check the run log; when upstream"
+            echo "drifted, rebase patches/, bump patches/REVISION, and re-dispatch."
+          } > "$RUNNER_TEMP/failure-issue.md"
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "$title" \
+            --body-file "$RUNNER_TEMP/failure-issue.md" || true

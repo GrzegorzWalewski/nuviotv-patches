@@ -1,0 +1,638 @@
+From 72c89e0201deb24d9caabb7fd0beadfc7245d64c Mon Sep 17 00:00:00 2001
+From: TVP Patch Maintainer <patches@localhost>
+Date: Thu, 10 Dec 2026 00:29:00 +0100
+Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
+
+Stremio addons can attach skip segments to stream rows as
+behaviorHints.skipSegments: [{"type": "intro", "start": 52.4, "end": 98.1}]
+with start/end in seconds (type from the SkipInterval vocabulary:
+intro, outro, recap, op, ed, movie-credits, post-credits, mixed-ed).
+
+Keep them in a small in-memory @Singleton (AddonSkipSegmentStore) filled by
+StreamRepositoryImpl.getStreamsFromAddon right after the DTO mapping (first
+row carrying segments wins), read by the internal player (fetchSkipIntervals,
+before the movie branch, with the skipIntroFetchedKey handling mirrored so
+the observer does not refetch) and the external playback tracker
+(resolveSkipSegmentsJson, after the settings gate, with the same
+{type,start,end} JSONArray emission).
+
+Also persist them into the stream link cache blob (save gains skipSegments,
+CachedStreamLink carries them back) and refill the store in the
+reuse-last-link restore branch of StreamScreenViewModel, so cached playback
+skips segments without a fresh addon /stream request; the player-side cache
+writes keep the current store value so they do not drop them.
+
+Unit tests cover store/lookup roundtrip with the videoId-over-contentId
+precedence, clear, defensive drops, and the Moshi parse of
+behaviorHints.skipSegments (unknown keys ignored, missing field null).
+---
+ .../tv/core/player/ExternalPlaybackTracker.kt |  21 +++
+ .../tv/data/local/StreamLinkCacheDataStore.kt |  37 ++++-
+ .../tv/data/remote/dto/StreamResponseDto.kt   |   9 ++
+ .../data/repository/AddonSkipSegmentStore.kt  |  79 ++++++++++
+ .../data/repository/StreamRepositoryImpl.kt   |  15 +-
+ .../screens/player/PlayerRuntimeController.kt |   3 +
+ .../PlayerRuntimeControllerObservers.kt       |  18 +++
+ .../player/PlayerRuntimeControllerStreams.kt  |   2 +
+ .../tv/ui/screens/player/PlayerViewModel.kt   |   3 +
+ .../screens/stream/StreamScreenViewModel.kt   |  12 ++
+ .../repository/AddonSkipSegmentStoreTest.kt   | 143 ++++++++++++++++++
+ 11 files changed, 338 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
+ create mode 100644 app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
+
+diff --git a/app/src/main/java/com/nuvio/tv/core/player/ExternalPlaybackTracker.kt b/app/src/main/java/com/nuvio/tv/core/player/ExternalPlaybackTracker.kt
+index c8688f1..dd76142 100644
+--- a/app/src/main/java/com/nuvio/tv/core/player/ExternalPlaybackTracker.kt
++++ b/app/src/main/java/com/nuvio/tv/core/player/ExternalPlaybackTracker.kt
+@@ -25,6 +25,7 @@ import com.nuvio.tv.domain.model.Video
+ import com.nuvio.tv.domain.model.WatchProgress
+ import com.nuvio.tv.domain.repository.MetaRepository
+ import com.nuvio.tv.domain.repository.WatchProgressRepository
++import com.nuvio.tv.data.repository.AddonSkipSegmentStore
+ import com.nuvio.tv.data.repository.SkipIntroRepository
+ import com.nuvio.tv.data.repository.SkipInterval
+ import com.nuvio.tv.ui.screens.player.PlayerNextEpisodeRules
+@@ -204,6 +205,7 @@ class ExternalPlaybackTracker @Inject constructor(
+     private val episodeShufflePlayback: EpisodeShufflePlayback,
+     private val playerSettingsDataStore: PlayerSettingsDataStore,
+     private val skipIntroRepository: SkipIntroRepository,
++    private val addonSkipSegmentStore: AddonSkipSegmentStore,
+     private val cloudLibraryRepository: CloudLibraryRepository,
+     private val cloudPlaybackProgressStore: CloudLibraryPlaybackProgressStore,
+     private val cloudPlaybackSessionStore: CloudLibraryPlaybackSessionStore,
+@@ -499,6 +501,25 @@ class ExternalPlaybackTracker @Inject constructor(
+         val settings = playerSettingsDataStore.playerSettings.first()
+         if (!settings.shouldSendSkipSegments()) return null
+ 
++        // Skip segments Stremio addons attach to stream rows take priority over the network
++        // providers. They live in memory only, so no timeout is needed; with none kept, the
++        // providers below take over as before.
++        addonSkipSegmentStore.lookup(metadata.contentType, metadata.videoId, metadata.contentId)
++            ?.takeIf { it.isNotEmpty() }
++            ?.let { segments ->
++                val forwarded = externalSkipIntervals(segments)
++                val arr = org.json.JSONArray()
++                forwarded.forEach { iv ->
++                    arr.put(
++                        org.json.JSONObject()
++                            .put("type", iv.type)
++                            .put("start", iv.startTime)
++                            .put("end", iv.endTime)
++                    )
++                }
++                return arr.toString()
++            }
++
+         // videoId carries the episode-specific id (e.g. mal:/kitsu:/imdb); fall back to contentId.
+         val effectiveId = metadata.videoId.takeIf { it.isNotBlank() } ?: metadata.contentId
+ 
+diff --git a/app/src/main/java/com/nuvio/tv/data/local/StreamLinkCacheDataStore.kt b/app/src/main/java/com/nuvio/tv/data/local/StreamLinkCacheDataStore.kt
+index cb9c571..1ff8858 100644
+--- a/app/src/main/java/com/nuvio/tv/data/local/StreamLinkCacheDataStore.kt
++++ b/app/src/main/java/com/nuvio/tv/data/local/StreamLinkCacheDataStore.kt
+@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.Preferences
+ import androidx.datastore.preferences.core.edit
+ import androidx.datastore.preferences.core.stringPreferencesKey
+ import com.nuvio.tv.core.profile.ProfileManager
++import com.nuvio.tv.data.repository.SkipInterval
+ import kotlinx.coroutines.flow.first
+ import org.json.JSONArray
+ import org.json.JSONObject
+@@ -37,7 +38,9 @@ data class CachedStreamLink(
+     val streamDescription: String? = null,
+     /** The season and episode the Usenet release was searched by, when the episode's own numbering differs. */
+     val usenetSeason: Int? = null,
+-    val usenetEpisode: Int? = null
++    val usenetEpisode: Int? = null,
++    /** Skip segments Stremio addons attached to the stream rows, restored with the reused link. */
++    val skipSegments: List<SkipInterval>? = null
+ )
+ 
+ @Singleton
+@@ -77,7 +80,8 @@ class StreamLinkCacheDataStore @Inject constructor(
+         addonLogo: String? = null,
+         streamDescription: String? = null,
+         usenetSeason: Int? = null,
+-        usenetEpisode: Int? = null
++        usenetEpisode: Int? = null,
++        skipSegments: List<SkipInterval>? = null
+     ) {
+         // Loopback Usenet capabilities expire with the playback process; the release is kept instead.
+         if (com.nuvio.tv.core.usenet.UsenetSidecar.isSessionUrl(url)) return
+@@ -106,6 +110,14 @@ class StreamLinkCacheDataStore @Inject constructor(
+             streamDescription?.let { put("streamDescription", it) }
+             usenetSeason?.let { put("usenetSeason", it) }
+             usenetEpisode?.let { put("usenetEpisode", it) }
++            skipSegments?.let { segments ->
++                put("skipSegments", JSONArray(segments.map { interval ->
++                    JSONObject()
++                        .put("type", interval.type)
++                        .put("start", interval.startTime)
++                        .put("end", interval.endTime)
++                }))
++            }
+         }.toString()
+ 
+         store().edit { prefs ->
+@@ -153,6 +165,24 @@ class StreamLinkCacheDataStore @Inject constructor(
+                 }
+             }?.takeIf { it.isNotEmpty() }
+ 
++            // Entries saved before skip segments ride along keep working: a missing or
++            // malformed array leaves null instead of invalidating the whole entry.
++            val skipSegments = json.optJSONArray("skipSegments")?.let { arr ->
++                (0 until arr.length()).mapNotNull { i ->
++                    runCatching {
++                        val obj = arr.optJSONObject(i) ?: return@runCatching null
++                        val start = obj.optDouble("start", Double.NaN)
++                        val end = obj.optDouble("end", Double.NaN)
++                        val type = obj.optString("type").takeIf { type -> type.isNotBlank() }
++                        if (type == null || !start.isFinite() || !end.isFinite() || end <= 0.0) {
++                            null
++                        } else {
++                            SkipInterval(startTime = start, endTime = end, type = type, provider = "addon")
++                        }
++                    }.getOrNull()
++                }
++            }?.takeIf { it.isNotEmpty() }
++
+             CachedStreamLink(
+                 url = url,
+                 streamName = streamName,
+@@ -177,7 +207,8 @@ class StreamLinkCacheDataStore @Inject constructor(
+                 addonLogo = json.optString("addonLogo", "").ifBlank { null },
+                 streamDescription = json.optString("streamDescription", "").ifBlank { null },
+                 usenetSeason = if (json.has("usenetSeason")) json.optInt("usenetSeason", -1).takeIf { it >= 0 } else null,
+-                usenetEpisode = if (json.has("usenetEpisode")) json.optInt("usenetEpisode", -1).takeIf { it >= 1 } else null
++                usenetEpisode = if (json.has("usenetEpisode")) json.optInt("usenetEpisode", -1).takeIf { it >= 1 } else null,
++                skipSegments = skipSegments
+             )
+         }.getOrNull()
+ 
+diff --git a/app/src/main/java/com/nuvio/tv/data/remote/dto/StreamResponseDto.kt b/app/src/main/java/com/nuvio/tv/data/remote/dto/StreamResponseDto.kt
+index 0e0b288..77eff77 100644
+--- a/app/src/main/java/com/nuvio/tv/data/remote/dto/StreamResponseDto.kt
++++ b/app/src/main/java/com/nuvio/tv/data/remote/dto/StreamResponseDto.kt
+@@ -102,10 +102,19 @@ data class BehaviorHintsDto(
+     @Json(name = "filename") val filename: String? = null,
+     @Json(name = "audioDelayMs") val audioDelayMs: Double? = null,
+     @Json(name = "audioDelayLanguage") val audioDelayLanguage: String? = null,
++    // Skip segments Stremio addons attach to stream rows: start/end are seconds.
++    @Json(name = "skipSegments") val skipSegments: List<SkipSegmentDto>? = null,
+     // Object, array or string: normalized by toStreamClearKeys.
+     @Json(name = "clearKeys") val clearKeys: Any? = null
+ )
+ 
++@JsonClass(generateAdapter = true)
++data class SkipSegmentDto(
++    @Json(name = "type") val type: String? = null,
++    @Json(name = "start") val start: Double? = null,
++    @Json(name = "end") val end: Double? = null
++)
++
+ @JsonClass(generateAdapter = true)
+ data class ProxyHeadersDto(
+     @Json(name = "request") val request: Map<String, String>? = null,
+diff --git a/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt b/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
+new file mode 100644
+index 0000000..1f874d5
+--- /dev/null
++++ b/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
+@@ -0,0 +1,79 @@
++package com.nuvio.tv.data.repository
++
++import com.nuvio.tv.data.remote.dto.SkipSegmentDto
++import java.util.concurrent.ConcurrentHashMap
++import javax.inject.Inject
++import javax.inject.Singleton
++
++/**
++ * Keeps the skip segments Stremio addons attach to stream rows (`behaviorHints.skipSegments`).
++ *
++ * Filled while addon streams are parsed, before the DTOs are mapped away, and read by the
++ * internal player runtime and the external playback tracker, which only see mapped domain
++ * models. Entries are keyed by the stream request they answered: `"$contentType:$effectiveId"`,
++ * with the effective id the request used (videoId, else contentId). Addon segments take
++ * priority over the network providers; with none kept, those providers take over as before.
++ */
++@Singleton
++class AddonSkipSegmentStore @Inject constructor() {
++
++    private val segmentsByKey = ConcurrentHashMap<String, List<SkipInterval>>()
++
++    /** Persists [SkipSegmentDto] rows; malformed entries are dropped, never thrown. */
++    fun store(
++        contentType: String?,
++        videoId: String?,
++        contentId: String?,
++        segments: List<SkipSegmentDto>
++    ) {
++        storeIntervals(contentType, videoId, contentId, segments.mapNotNull { toInterval(it) })
++    }
++
++    /** Same [store], for segments already shaped as [SkipInterval] (e.g. restored from the link cache). */
++    fun store(
++        contentType: String?,
++        videoId: String?,
++        contentId: String?,
++        segments: List<SkipInterval>
++    ) {
++        storeIntervals(contentType, videoId, contentId, segments)
++    }
++
++    fun lookup(contentType: String?, videoId: String?, contentId: String?): List<SkipInterval>? =
++        segmentsByKey[key(contentType, videoId, contentId)]
++
++    fun clear() {
++        segmentsByKey.clear()
++    }
++
++    private fun storeIntervals(
++        contentType: String?,
++        videoId: String?,
++        contentId: String?,
++        segments: List<SkipInterval>
++    ) {
++        val cacheKey = key(contentType, videoId, contentId)
++        if (segments.isEmpty()) {
++            segmentsByKey.remove(cacheKey)
++        } else {
++            segmentsByKey[cacheKey] = segments
++        }
++    }
++
++    private fun toInterval(dto: SkipSegmentDto): SkipInterval? {
++        val type = dto.type?.takeIf { it.isNotBlank() } ?: return null
++        val start = dto.start ?: return null
++        val end = dto.end ?: return null
++        if (!start.isFinite() || !end.isFinite() || end <= 0.0) return null
++        return SkipInterval(startTime = start, endTime = end, type = type, provider = ADDON_PROVIDER)
++    }
++
++    private fun key(contentType: String?, videoId: String?, contentId: String?): String {
++        val effectiveId = videoId?.takeIf { it.isNotBlank() } ?: contentId.orEmpty()
++        return "${contentType.orEmpty()}:$effectiveId"
++    }
++
++    private companion object {
++        const val ADDON_PROVIDER = "addon"
++    }
++}
+\ No newline at end of file
+diff --git a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
+index 7ff7d29..87e948e 100644
+--- a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
++++ b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
+@@ -71,7 +71,9 @@ class StreamRepositoryImpl @Inject constructor(
+     private val localDebridAvailabilityService: LocalDebridAvailabilityService,
+     private val usenetSourceSettings: UsenetSourceSettings,
+     private val builtInUsenetService: BuiltInUsenetService,
+-    private val serverStreams: ServerStreams
++    private val serverStreams: ServerStreams,
++    // Keeps the skip segments addons attach to stream rows, for the players to read.
++    private val addonSkipSegmentStore: AddonSkipSegmentStore
+ ) : StreamRepository {
+     private val streamSearchSessions = StreamSearchSessionCache()
+     private val localPluginSearchPaused = MutableStateFlow(false)
+@@ -788,6 +790,17 @@ class StreamRepositoryImpl @Inject constructor(
+                 val streams = result.data.streams?.map { 
+                     it.toDomain(addonName, addonLogo) 
+                 } ?: emptyList()
++                // Keep the skip segments the addon attached to its stream rows for the players.
++                // Rows may repeat the same hints: the first row that carries segments wins.
++                result.data.streams?.firstNotNullOfOrNull { it.behaviorHints?.skipSegments }
++                    ?.let { segments ->
++                        addonSkipSegmentStore.store(
++                            contentType = type,
++                            videoId = videoId,
++                            contentId = videoId,
++                            segments = segments
++                        )
++                    }
+                 Log.d(TAG, "Streams success addon=$addonName count=${streams.size} url=$streamUrl")
+                 NetworkResult.Success(streams)
+             }
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+index 9475fb0..5eef002 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeController.kt
+@@ -41,6 +41,7 @@ import com.nuvio.tv.data.local.BingeGroupCacheDataStore
+ import com.nuvio.tv.data.local.StreamAutoPlayMode
+ import com.nuvio.tv.data.mediaserver.ServerPlayback
+ import com.nuvio.tv.data.mediaserver.ServerStreams
++import com.nuvio.tv.data.repository.AddonSkipSegmentStore
+ import com.nuvio.tv.data.repository.ParentalGuideRepository
+ import com.nuvio.tv.data.repository.PlaybackIssueErrorInput
+ import com.nuvio.tv.data.repository.PlaybackIssueReportRepository
+@@ -84,6 +85,8 @@ class PlayerRuntimeController(
+     internal val addonEventDispatcher: AddonEventDispatcher,
+     internal val traktEpisodeMappingService: TraktEpisodeMappingService,
+     internal val skipIntroRepository: SkipIntroRepository,
++    // Skip segments Stremio addons attach to stream rows; read by fetchSkipIntervals.
++    internal val addonSkipSegmentStore: AddonSkipSegmentStore,
+     internal val playerSettingsDataStore: PlayerSettingsDataStore,
+     internal val deviceLocalPlayerPreferences: DeviceLocalPlayerPreferences,
+     internal val streamLinkCacheDataStore: StreamLinkCacheDataStore,
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerObservers.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerObservers.kt
+index bbfb03a..f06872c 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerObservers.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerObservers.kt
+@@ -63,6 +63,7 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
+                 if (isTorrentStream && torrentInfoHash != null) {
+                     streamLinkCacheDataStore.save(
+                         contentKey = key,
++                        skipSegments = addonSkipSegmentStore.lookup(contentType, currentVideoId, contentId),
+                         url = "",
+                         streamName = state.currentStreamName ?: title,
+                         headers = emptyMap(),
+@@ -82,6 +83,7 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
+                 } else if (currentStreamUrl.isNotBlank() && !isServerStream) {
+                     streamLinkCacheDataStore.save(
+                         contentKey = key,
++                        skipSegments = addonSkipSegmentStore.lookup(contentType, currentVideoId, contentId),
+                         url = currentStreamUrl,
+                         streamName = state.currentStreamName ?: title,
+                         headers = currentHeaders,
+@@ -656,6 +658,22 @@ internal fun PlayerRuntimeController.fetchSkipIntervals(id: String?, season: Int
+     // Prefer videoId over contentId - videoId carries the season/episode-specific ID
+     val effectiveId = currentVideoId?.takeIf { it.isNotBlank() } ?: id
+ 
++    // Skip segments Stremio addons attach to stream rows take priority over the network
++    // providers. They live in memory only, so no timeout is needed; with none kept, the
++    // regular providers below take over as before. Without a content type, both the
++    // movie and series keys are tried: the first one that was filled wins.
++    val addonKey = "addon:$effectiveId"
++    if (skipIntroFetchedKey != addonKey) {
++        val addonSegments = addonSkipSegmentStore.lookup(contentType, currentVideoId, id)
++            ?: addonSkipSegmentStore.lookup("movie", effectiveId, id)
++            ?: addonSkipSegmentStore.lookup("series", effectiveId, id)
++        if (!addonSegments.isNullOrEmpty()) {
++            skipIntroFetchedKey = addonKey
++            setApiSkipIntervals(addonSegments)
++            return
++        }
++    }
++
+     if (contentType.equals("movie", ignoreCase = true)) {
+         val key = "movie:$id:$effectiveId"
+         if (skipIntroFetchedKey == key) return
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
+index b93e1af..9148eb7 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerRuntimeControllerStreams.kt
+@@ -778,6 +778,7 @@ private fun PlayerRuntimeController.persistSelectedStreamForReuse(
+     scope.launch {
+         streamLinkCacheDataStore.save(
+             contentKey = key,
++            skipSegments = addonSkipSegmentStore.lookup(contentType, currentVideoId, contentId),
+             url = url,
+             streamName = streamName,
+             headers = headers,
+@@ -810,6 +811,7 @@ private fun PlayerRuntimeController.persistTorrentStreamForReuse(stream: Stream)
+     scope.launch {
+         streamLinkCacheDataStore.save(
+             contentKey = key,
++            skipSegments = addonSkipSegmentStore.lookup(contentType, currentVideoId, contentId),
+             url = "",
+             streamName = streamName,
+             headers = emptyMap(),
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerViewModel.kt b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerViewModel.kt
+index 0a5eb9e..b05e925 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerViewModel.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/player/PlayerViewModel.kt
+@@ -38,6 +38,7 @@ import com.nuvio.tv.data.local.TraktAuthDataStore
+ import com.nuvio.tv.data.local.TraktSettingsDataStore
+ import com.nuvio.tv.data.local.TrailerSettingsDataStore
+ import com.nuvio.tv.data.local.WatchedSeriesStateHolder
++import com.nuvio.tv.data.repository.AddonSkipSegmentStore
+ import com.nuvio.tv.data.repository.TraktRelatedService
+ import com.nuvio.tv.data.trailer.TrailerService
+ import dagger.hilt.android.lifecycle.HiltViewModel
+@@ -63,6 +64,7 @@ class PlayerViewModel @Inject constructor(
+     private val addonEventDispatcher: AddonEventDispatcher,
+     private val traktEpisodeMappingService: TraktEpisodeMappingService,
+     private val skipIntroRepository: SkipIntroRepository,
++    private val addonSkipSegmentStore: AddonSkipSegmentStore,
+     private val playerSettingsDataStore: PlayerSettingsDataStore,
+     private val deviceLocalPlayerPreferences: DeviceLocalPlayerPreferences,
+     private val streamLinkCacheDataStore: StreamLinkCacheDataStore,
+@@ -127,6 +129,7 @@ class PlayerViewModel @Inject constructor(
+         addonEventDispatcher = addonEventDispatcher,
+         traktEpisodeMappingService = traktEpisodeMappingService,
+         skipIntroRepository = skipIntroRepository,
++        addonSkipSegmentStore = addonSkipSegmentStore,
+         playerSettingsDataStore = playerSettingsDataStore,
+         deviceLocalPlayerPreferences = deviceLocalPlayerPreferences,
+         streamLinkCacheDataStore = streamLinkCacheDataStore,
+diff --git a/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt b/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
+index c3f116e..3153174 100644
+--- a/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
++++ b/app/src/main/java/com/nuvio/tv/ui/screens/stream/StreamScreenViewModel.kt
+@@ -35,6 +35,7 @@ import com.nuvio.tv.data.mediaserver.ServerPlayback
+ import com.nuvio.tv.data.mediaserver.ServerPlaybackTarget
+ import com.nuvio.tv.data.mediaserver.ServerStreams
+ import com.nuvio.tv.data.mediaserver.serverPlaybackMessageRes
++import com.nuvio.tv.data.repository.AddonSkipSegmentStore
+ import com.nuvio.tv.domain.model.AddonStreams
+ import com.nuvio.tv.domain.model.Meta
+ import com.nuvio.tv.domain.model.Stream
+@@ -90,6 +91,7 @@ class StreamScreenViewModel @Inject constructor(
+     private val metaRepository: MetaRepository,
+     private val playerSettingsDataStore: PlayerSettingsDataStore,
+     private val streamLinkCacheDataStore: StreamLinkCacheDataStore,
++    private val addonSkipSegmentStore: AddonSkipSegmentStore,
+     private val streamBadgePresentation: StreamBadgePresentation,
+     streamBadgeSettingsDataStore: StreamBadgeSettingsDataStore,
+     private val bingeGroupCacheDataStore: BingeGroupCacheDataStore,
+@@ -495,6 +497,13 @@ class StreamScreenViewModel @Inject constructor(
+                     contentKey = streamCacheKey,
+                     maxAgeMs = playerSettings.streamReuseLastLinkCacheHours * 60L * 60L * 1000L
+                 )
++                // The skip segments Stremio addons attached to the stream rows ride along with
++                // the cached link, so reuse-last-link playback (Usenet variant included, which
++                // restores from the same cached entry) can skip them without a fresh /stream
++                // request having filled the store in this session.
++                cached?.skipSegments?.let { segments ->
++                    addonSkipSegmentStore.store(contentType, videoId, contentId, segments)
++                }
+                 // A Usenet release opens again like a chosen result, with today's providers, unless
+                 // it has failed since or no provider is enabled; the list then shows as usual.
+                 val cachedUsenet = cached?.nzbUrl?.let { nzbUrl ->
+@@ -1567,6 +1576,7 @@ class StreamScreenViewModel @Inject constructor(
+                     pendingCacheSaveJob = viewModelScope.launch {
+                         streamLinkCacheDataStore.save(
+                             contentKey = streamCacheKey,
++                            skipSegments = addonSkipSegmentStore.lookup(contentType, videoId, contentId),
+                             url = result.url,
+                             streamName = resolved.streamName,
+                             headers = null,
+@@ -1940,6 +1950,7 @@ class StreamScreenViewModel @Inject constructor(
+             pendingCacheSaveJob = viewModelScope.launch {
+                 streamLinkCacheDataStore.save(
+                     contentKey = streamCacheKey,
++                    skipSegments = addonSkipSegmentStore.lookup(contentType, videoId, contentId),
+                     url = url,
+                     streamName = playbackInfo.streamName,
+                     headers = playbackInfo.headers,
+@@ -1975,6 +1986,7 @@ class StreamScreenViewModel @Inject constructor(
+             } ?: return@launch
+             streamLinkCacheDataStore.save(
+                 contentKey = streamCacheKey,
++                skipSegments = addonSkipSegmentStore.lookup(contentType, videoId, contentId),
+                 url = "",
+                 streamName = stream.name ?: stream.addonName,
+                 headers = null,
+diff --git a/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt b/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
+new file mode 100644
+index 0000000..9937607
+--- /dev/null
++++ b/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
+@@ -0,0 +1,143 @@
++package com.nuvio.tv.data.repository
++
++import com.nuvio.tv.data.remote.dto.SkipSegmentDto
++import com.nuvio.tv.data.remote.dto.StreamResponseDto
++import com.squareup.moshi.Moshi
++import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class AddonSkipSegmentStoreTest {
++
++    private val store = AddonSkipSegmentStore()
++
++    @Test
++    fun `stored segments are looked up by the videoId key`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = "tt0111161",
++            segments = listOf(
++                SkipSegmentDto(type = "intro", start = 52.4, end = 98.1),
++                SkipSegmentDto(type = "outro", start = 2400.0, end = 2450.5)
++            )
++        )
++
++        assertEquals(
++            listOf(
++                SkipInterval(startTime = 52.4, endTime = 98.1, type = "intro", provider = "addon"),
++                SkipInterval(startTime = 2400.0, endTime = 2450.5, type = "outro", provider = "addon")
++            ),
++            store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null)
++        )
++    }
++
++    @Test
++    fun `videoId takes precedence over contentId`() {
++        store.store(
++            contentType = "series",
++            videoId = null,
++            contentId = "tt0903744",
++            segments = listOf(SkipSegmentDto(type = "intro", start = 40.0, end = 110.0))
++        )
++
++        // Stored under the contentId, found again by it.
++        assertEquals(
++            listOf(SkipInterval(40.0, 110.0, "intro", "addon")),
++            store.lookup(contentType = "series", videoId = null, contentId = "tt0903744")
++        )
++        // A non-blank videoId replaces the contentId in the key, so a different videoId misses.
++        assertNull(store.lookup(contentType = "series", videoId = "tt0903744:1:1", contentId = "tt0903744"))
++    }
++
++    @Test
++    fun `malformed entries are dropped without throwing`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(
++                SkipSegmentDto(type = null, start = 1.0, end = 2.0), // blank type
++                SkipSegmentDto(type = "   ", start = 1.0, end = 2.0), // blank type
++                SkipSegmentDto(type = "intro", start = null, end = 2.0), // missing start
++                SkipSegmentDto(type = "intro", start = 1.0, end = null), // missing end
++                SkipSegmentDto(type = "intro", start = Double.NaN, end = 2.0), // not finite
++                SkipSegmentDto(type = "intro", start = 1.0, end = Double.POSITIVE_INFINITY), // not finite
++                SkipSegmentDto(type = "intro", start = 1.0, end = 0.0), // end <= 0
++                SkipSegmentDto(type = "intro", start = 1.0, end = 2.0) // the one valid row
++            )
++        )
++
++        assertEquals(
++            listOf(SkipInterval(1.0, 2.0, "intro", "addon")),
++            store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null)
++        )
++    }
++
++    @Test
++    fun `a segments array with no valid entry is not kept`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(SkipSegmentDto(type = "intro", start = null, end = 2.0))
++        )
++
++        assertNull(store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null))
++    }
++
++    @Test
++    fun `clear empties the store`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(SkipSegmentDto(type = "intro", start = 1.0, end = 2.0))
++        )
++        store.clear()
++
++        assertNull(store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null))
++    }
++
++    @Test
++    fun `behaviorHints skipSegments parse and unknown keys are ignored`() {
++        val adapter = Moshi.Builder()
++            .add(KotlinJsonAdapterFactory())
++            .build()
++            .adapter(StreamResponseDto::class.java)
++
++        val dto = adapter.fromJson(
++            """
++            {"streams":[
++              {"url":"https://example.com/video.mp4","name":"1080p",
++               "behaviorHints":{"notWebReady":true,"unknownHint":"ignored",
++                 "skipSegments":[{"type":"intro","start":52.4,"end":98.1},
++                                 {"type":"post-credits","start":2480.25,"end":2500.0}]}}
++            ]}
++            """.trimIndent()
++        )!!
++
++        val segments = dto.streams!!.single().behaviorHints!!.skipSegments!!
++        assertEquals(listOf("intro", "post-credits"), segments.map { it.type })
++        assertEquals(52.4, segments[0].start)
++        assertEquals(98.1, segments[0].end)
++        assertEquals(2480.25, segments[1].start)
++        assertEquals(2500.0, segments[1].end)
++    }
++
++    @Test
++    fun `behaviorHints without skipSegments decode to null`() {
++        val adapter = Moshi.Builder()
++            .add(KotlinJsonAdapterFactory())
++            .build()
++            .adapter(StreamResponseDto::class.java)
++
++        val dto = adapter.fromJson(
++            """{"streams":[{"url":"https://example.com/v.mp4","behaviorHints":{"notWebReady":true}}]}"""
++        )!!
++
++        assertNull(dto.streams!!.single().behaviorHints!!.skipSegments)
++        assertEquals("https://example.com/v.mp4", dto.streams!!.single().url)
++    }
++}
+\ No newline at end of file
+-- 
+2.45.1.windows.1
+
