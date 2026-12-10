@@ -1,4 +1,4 @@
-From 1b59470065358d87e771392af42427d458b2bad4 Mon Sep 17 00:00:00 2001
+From ae4d11b9c280d8f8cabc1727e15b6cfefad40ace Mon Sep 17 00:00:00 2001
 From: TVP Patch Maintainer <patches@localhost>
 Date: Thu, 10 Dec 2026 00:29:00 +0100
 Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
@@ -37,7 +37,8 @@ behaviorHints.skipSegments (unknown keys ignored, missing field null).
  .../tv/ui/screens/player/PlayerViewModel.kt   |   3 +
  .../screens/stream/StreamScreenViewModel.kt   |  12 ++
  .../repository/AddonSkipSegmentStoreTest.kt   | 143 ++++++++++++++++++
- 11 files changed, 338 insertions(+), 4 deletions(-)
+ .../StreamRepositoryPluginIsolationTest.kt    |   3 +-
+ 12 files changed, 340 insertions(+), 5 deletions(-)
  create mode 100644 app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
  create mode 100644 app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
 
@@ -633,6 +634,20 @@ index 0000000..dc74845
 +    }
 +}
 \ No newline at end of file
+diff --git a/app/src/test/java/com/nuvio/tv/data/repository/StreamRepositoryPluginIsolationTest.kt b/app/src/test/java/com/nuvio/tv/data/repository/StreamRepositoryPluginIsolationTest.kt
+index 134353c..0e2fb61 100644
+--- a/app/src/test/java/com/nuvio/tv/data/repository/StreamRepositoryPluginIsolationTest.kt
++++ b/app/src/test/java/com/nuvio/tv/data/repository/StreamRepositoryPluginIsolationTest.kt
+@@ -440,7 +440,8 @@ class StreamRepositoryPluginIsolationTest {
+                     every { isNativeRequest(any()) } returns false
+                     every { revision } returns 0
+                     every { sources(any(), any(), any(), any(), any(), any()) } returns serverSources
+-                }
++                },
++                addonSkipSegmentStore = AddonSkipSegmentStore()
+             ),
+             api = api,
+             tmdbService = tmdbService,
 -- 
 2.45.1.windows.1
 
