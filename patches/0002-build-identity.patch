@@ -1,8 +1,8 @@
-From 0f9e6c50ed1f0fd9ef49a4ebfa287d325fc87c73 Mon Sep 17 00:00:00 2001
+From 2c99fe47e606a19c9b77ac7891e060b09ca47566 Mon Sep 17 00:00:00 2001
 From: TVP Patch Maintainer <patches@localhost>
-Date: Thu, 10 Dec 2026 00:53:20 +0100
-Subject: [PATCH 2/2] build: install beside the official app, overridable
- version code, updater repo
+Date: Thu, 10 Dec 2026 08:33:12 +0100
+Subject: [PATCH 2/2] build: separate identity, versioned versionCode, updater
+ repo properties
 
 - the full flavor gains applicationIdSuffix ".tvp", so the patched APK installs
   beside the official com.nuvio.tv instead of replacing it; the playstore flavor

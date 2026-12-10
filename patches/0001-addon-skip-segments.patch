@@ -1,4 +1,4 @@
-From 72c89e0201deb24d9caabb7fd0beadfc7245d64c Mon Sep 17 00:00:00 2001
+From 1b59470065358d87e771392af42427d458b2bad4 Mon Sep 17 00:00:00 2001
 From: TVP Patch Maintainer <patches@localhost>
 Date: Thu, 10 Dec 2026 00:29:00 +0100
 Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
@@ -196,7 +196,7 @@ index 0e0b288..77eff77 100644
      @Json(name = "request") val request: Map<String, String>? = null,
 diff --git a/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt b/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
 new file mode 100644
-index 0000000..1f874d5
+index 0000000..7859229
 --- /dev/null
 +++ b/app/src/main/java/com/nuvio/tv/data/repository/AddonSkipSegmentStore.kt
 @@ -0,0 +1,79 @@
@@ -222,7 +222,7 @@ index 0000000..1f874d5
 +    private val segmentsByKey = ConcurrentHashMap<String, List<SkipInterval>>()
 +
 +    /** Persists [SkipSegmentDto] rows; malformed entries are dropped, never thrown. */
-+    fun store(
++    fun storeDto(
 +        contentType: String?,
 +        videoId: String?,
 +        contentId: String?,
@@ -231,7 +231,7 @@ index 0000000..1f874d5
 +        storeIntervals(contentType, videoId, contentId, segments.mapNotNull { toInterval(it) })
 +    }
 +
-+    /** Same [store], for segments already shaped as [SkipInterval] (e.g. restored from the link cache). */
++    /** Like [storeDto], for segments already shaped as [SkipInterval] (e.g. restored from the link cache). */
 +    fun store(
 +        contentType: String?,
 +        videoId: String?,
@@ -281,7 +281,7 @@ index 0000000..1f874d5
 +}
 \ No newline at end of file
 diff --git a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
-index 7ff7d29..87e948e 100644
+index 7ff7d29..63da853 100644
 --- a/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
 +++ b/app/src/main/java/com/nuvio/tv/data/repository/StreamRepositoryImpl.kt
 @@ -71,7 +71,9 @@ class StreamRepositoryImpl @Inject constructor(
@@ -303,7 +303,7 @@ index 7ff7d29..87e948e 100644
 +                // Rows may repeat the same hints: the first row that carries segments wins.
 +                result.data.streams?.firstNotNullOfOrNull { it.behaviorHints?.skipSegments }
 +                    ?.let { segments ->
-+                        addonSkipSegmentStore.store(
++                        addonSkipSegmentStore.storeDto(
 +                            contentType = type,
 +                            videoId = videoId,
 +                            contentId = videoId,
@@ -485,7 +485,7 @@ index c3f116e..3153174 100644
                  headers = null,
 diff --git a/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt b/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
 new file mode 100644
-index 0000000..9937607
+index 0000000..dc74845
 --- /dev/null
 +++ b/app/src/test/java/com/nuvio/tv/data/repository/AddonSkipSegmentStoreTest.kt
 @@ -0,0 +1,143 @@
@@ -505,7 +505,7 @@ index 0000000..9937607
 +
 +    @Test
 +    fun `stored segments are looked up by the videoId key`() {
-+        store.store(
++        store.storeDto(
 +            contentType = "movie",
 +            videoId = "tt0111161",
 +            contentId = "tt0111161",
@@ -526,7 +526,7 @@ index 0000000..9937607
 +
 +    @Test
 +    fun `videoId takes precedence over contentId`() {
-+        store.store(
++        store.storeDto(
 +            contentType = "series",
 +            videoId = null,
 +            contentId = "tt0903744",
@@ -544,7 +544,7 @@ index 0000000..9937607
 +
 +    @Test
 +    fun `malformed entries are dropped without throwing`() {
-+        store.store(
++        store.storeDto(
 +            contentType = "movie",
 +            videoId = "tt0111161",
 +            contentId = null,
@@ -568,7 +568,7 @@ index 0000000..9937607
 +
 +    @Test
 +    fun `a segments array with no valid entry is not kept`() {
-+        store.store(
++        store.storeDto(
 +            contentType = "movie",
 +            videoId = "tt0111161",
 +            contentId = null,
@@ -580,7 +580,7 @@ index 0000000..9937607
 +
 +    @Test
 +    fun `clear empties the store`() {
-+        store.store(
++        store.storeDto(
 +            contentType = "movie",
 +            videoId = "tt0111161",
 +            contentId = null,
