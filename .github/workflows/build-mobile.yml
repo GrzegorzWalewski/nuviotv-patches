@@ -277,15 +277,24 @@ jobs:
           NUVIO_RELEASE_STORE_PASSWORD: ${{ secrets.NUVIO_RELEASE_STORE_PASSWORD }}
         run: |
           set -euo pipefail
-          # Upstream androidApp/build.gradle.kts signs with env("NUVIO_RELEASE_*") first,
-          # then local.properties, then the gradle defaults (alias nuviotv, passwords
-          # 815787; the signing block falls back to file("../nuviotv.jks") relative to
-          # androidApp/ -> so decode the keystore to the clone root as nuviotv.jks).
-          # The same keystore signs the tv and mobile patched builds.
+          # Upstream androidApp/build.gradle.kts reads NUVIO_RELEASE_* ONLY from
+          # local.properties (rootProject.file(...); no env lookup, no gradle
+          # defaults) and resolves the storeFile path against the root project,
+          # i.e. the clone root. The decode below lands nuviotv.jks there, so the
+          # four keys must ALSO be appended to local.properties with a
+          # root-project-relative value -- otherwise the signing guard silently
+          # skips storeFile and packageFullRelease fails with a null-storeFile
+          # error. The same keystore signs the tv and mobile patched builds.
           printf '%s' "$NUVIO_KEYSTORE_BASE64" | base64 --decode > nuviotv.jks
           if [ ! -s nuviotv.jks ]; then
             echo "::warning::decoded nuviotv.jks is empty (NUVIO_KEYSTORE_BASE64 unset?) -- release signing will fail"
           fi
+          {
+            echo "NUVIO_RELEASE_STORE_FILE=nuviotv.jks"
+            echo "NUVIO_RELEASE_KEY_ALIAS=${NUVIO_RELEASE_KEY_ALIAS:-nuviotv}"
+            echo "NUVIO_RELEASE_KEY_PASSWORD=${NUVIO_RELEASE_KEY_PASSWORD:-815787}"
+            echo "NUVIO_RELEASE_STORE_PASSWORD=${NUVIO_RELEASE_STORE_PASSWORD:-815787}"
+          } >> local.properties
           echo "NUVIO_RELEASE_STORE_FILE=${NUVIO_RELEASE_STORE_FILE:-../nuviotv.jks}" >> "$GITHUB_ENV"
           echo "NUVIO_RELEASE_KEY_ALIAS=${NUVIO_RELEASE_KEY_ALIAS:-nuviotv}"         >> "$GITHUB_ENV"
           echo "NUVIO_RELEASE_KEY_PASSWORD=${NUVIO_RELEASE_KEY_PASSWORD:-815787}"     >> "$GITHUB_ENV"
