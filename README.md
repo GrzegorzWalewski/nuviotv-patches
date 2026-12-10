@@ -1,42 +1,64 @@
 # nuviotv-patches
 
 Personal patch series + release pipeline for
-[NuvioTV](https://github.com/NuvioMedia/NuvioTV).
+[NuvioTV](https://github.com/NuvioMedia/NuvioTV),
+[NuvioMobile](https://github.com/NuvioMedia/NuvioMobile) and
+[NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop): one patch directory
+(`patches/<target>/`) and one workflow per target.
 
-The binaries produced from this repository are **personal patched NuvioTV builds that
+The binaries produced from this repository are **personal patched Nuvio builds that
 honor Stremio-addon-provided skip segments (`behaviorHints.skipSegments`) over IntroDB**:
 the addon publishes skip segments on the stream rows themselves, and the patched player
 prefers them over the IntroDB lookup (falling back to IntroDB when the addon supplies none).
 
+## Targets
+
+| Target | Upstream | Patches | Workflow | Release assets |
+| ------ | -------- | ------- | -------- | -------------- |
+| tv | [NuvioMedia/NuvioTV](https://github.com/NuvioMedia/NuvioTV) | `patches/tv/` | [`build.yml`](.github/workflows/build.yml) | 4 per-ABI APKs |
+| mobile | [NuvioMedia/NuvioMobile](https://github.com/NuvioMedia/NuvioMobile) | `patches/mobile/` | [`build-mobile.yml`](.github/workflows/build-mobile.yml) | 4 per-ABI APKs |
+| desktop | [NuvioMedia/NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop) | `patches/desktop/` | [`build-desktop.yml`](.github/workflows/build-desktop.yml) | Windows MSI |
+
+Every target publishes under the **exact upstream tag**, release title **`<tag> (patched)`**.
+
 ## How it works
 
-1. [`build.yml`](.github/workflows/build.yml) runs on a 6-hour cron and via manual dispatch.
+1. [`build.yml`](.github/workflows/build.yml) (tv) runs on a 6-hour cron and via manual
+   dispatch; [`build-mobile.yml`](.github/workflows/build-mobile.yml) (mobile) and
+   [`build-desktop.yml`](.github/workflows/build-desktop.yml) (desktop) run via manual
+   dispatch (their 6-hour cron lands together with their patch series).
 2. The target tag is the dispatched `upstream_tag` input, else the **latest non-draft
-   release** of `NuvioMedia/NuvioTV` (prereleases included — our releases mirror the
-   upstream flags); if this repo already has a release with that tag the run exits
+   release** of that target's upstream repo (prereleases included — our releases mirror
+   the upstream flags); if this repo already has a release with that tag the run exits
    successfully without building (a dispatched tag/revision forces a rebuild).
-3. NuvioTV is cloned at that tag (depth 1) and every `patches/*.patch` is applied **in
-   order** with `git am --3way`. If application fails, CI files an issue and exits — the
-   last good release stays published and **the installed old build keeps working; that is
-   the designed outcome**.
+3. The upstream repo is cloned at that tag (depth 1; desktop additionally pulls the
+   LFS-backed Windows player runtime) and every `patches/<target>/*.patch` is applied
+   **in order** with `git am --3way`. If application fails, CI files an issue and exits —
+   the last good release stays published and **the installed old build keeps working;
+   that is the designed outcome**.
 4. The upstream `versionCode` is parsed **before** the patches (patch 0002 rewrites that
-   line) and the build runs as `:app:testFullReleaseUnitTest :app:assembleFullRelease`
-   with `-PpatchVersionCode=(upstream x 100 + revision)`.
-5. APKs are renamed so `AbiSelector` can match them (device ABI string in the file name,
-   else `universal`) and published with `gh release create` under the **exact upstream
-   tag**, with the prerelease flag mirroring upstream.
+   line); the Android builds (tv, mobile) run their targeted unit tests +
+   `assembleFullRelease` with `-PpatchVersionCode=(upstream x 100 + revision)`, and the
+   desktop build packages the Windows MSI (`packageReleaseMsi`).
+5. tv/mobile APKs are renamed so `AbiSelector` can match them (device ABI string in the
+   file name, else `universal`); the patched artifacts are published with
+   `gh release create` under the **exact upstream tag**, with the prerelease flag
+   mirroring upstream.
 
 ## Versioning
 
-- `versionCode = upstream versionCode x 100 + patch revision`
-  (e.g. upstream `1085` with patch revision `1` -> `108501`).
+- Android targets (tv, mobile): `versionCode = upstream versionCode x 100 + patch
+  revision` (e.g. upstream `1085` with patch revision `1` -> `108501`). The desktop MSI
+  has no `versionCode`; its `REVISION` only tracks the patch series.
+- The per-target patch revision lives in `patches/<target>/REVISION` (the `patch_rev`
+  dispatch input overrides it; a missing file falls back to `1`).
 - `versionName` stays untouched — the in-app updater compares versions against *this*
   repo's releases, so **release tags mirror upstream tags EXACTLY** (updater
   compatibility).
-- Patch `0002` redirects the updater's `GITHUB_OWNER`/`GITHUB_REPO` build config here via
-  `-PnuvioGithubOwner`/`-PnuvioGithubRepo`.
+- Patch `0002` redirects the updater's `GITHUB_OWNER`/`GITHUB_REPO` build config here
+  via `-PnuvioGithubOwner`/`-PnuvioGithubRepo` (per target).
 - **Re-running a tag rebuilds the release in place** (the old release is deleted and
-  recreated): re-install the APK manually.
+  recreated): re-install the APK/MSI manually.
 
 ## Installing — beside the official app
 
@@ -45,16 +67,22 @@ build lives at `com.nuvo.app.tvp` while the playstore flavor stays `com.nuvo.app
 patched APK is also signed with a different key, so it installs **beside** the official
 app instead of replacing it.
 
+The mobile target works the same way (patch `0002` gives the patched phone build its own
+application id, so it installs beside the official app); the desktop target ships a
+Windows MSI.
+
 ## Secrets & runtime credentials
 
-The workflow needs secrets to **build and sign**, and the **same runtime `BuildConfig`
+The workflows need secrets to **build and sign**, and the **same runtime `BuildConfig`
 values the official APK ships** to make login/sync work. Those runtime values are
 **public**: upstream bakes them as compiled string constants into every shipped APK, and
 this repo harvests them from the official APK of the release tag (see
 *Re-harvesting credentials* below).
 
 **Signing** (repo secrets; gradle defaults verified in upstream
-`app/build.gradle.kts:123-130` and the `signingConfigs` release block ~`:222`):
+`app/build.gradle.kts:123-130` and the `signingConfigs` release block ~`:222`).
+The **same keystore signs the tv and mobile patched builds** (same `NUVIO_RELEASE_*`
+mechanism); the desktop MSI build needs no keystore:
 
 | Name | Where | Required | Meaning |
 | ---- | ---- | -------- | ------- |
@@ -73,7 +101,7 @@ secrets except `INTRODB_API_URL` which is a variable):
 `IMDB_RATINGS_API_BASE_URL`, `AVATAR_PUBLIC_BASE_URL`,
 `UNIQUE_CONTRIBUTIONS_BASE_URL`, `PREMIUMIZE_CLIENT_ID`, `SPONSOR_NAMES`.
 
-The workflow writes them into `local.properties`/`local.dev.properties` with
+The workflows write them into `local.properties`/`local.dev.properties` with
 `${VAR:-<gradle default>}` fallbacks mirroring upstream's `app/build.gradle.kts`
 defaults, so the patched build bakes in exactly the values the official build does.
 
@@ -104,15 +132,18 @@ full string-pool dump when the class survives un-inlined.
 - **Supabase account login / cloud sync work** in these builds: they bake in the same
   public runtime values the official APK ships (harvested from its compiled
   `BuildConfig`); only `SENTRY_DSN` is intentionally left empty.
-- The **desktop (NuvioDesktop) and phone (NuvioMobile) ports** of this patch series are
-  **future work**; only the NuvioTV (Android) app is patched here.
+- The **desktop** target builds **Windows x64 MSIs only** — macOS and Linux are
+  deliberately not built.
+- The **mobile and desktop patch series land next** in `patches/mobile/` /
+  `patches/desktop/` (their `REVISION` files and build workflows are already in place).
 - The **usenet link-cache variant is covered by the refill** from patch `0001` (skip
   segments ride along in the cached link and refill the store on replay).
 
 ## GPL-3.0
 
 NuvioTV is licensed under the **GPL-3.0**, and the APKs published from this repo are
-**derivatives** of it. The `patches/*.patch` series applied with `git am` on the tagged
-upstream source is the **complete corresponding source** for every binary release: clone
+**derivatives** of it. The `patches/<target>/*.patch` series applied with `git am` on
+the tagged upstream source is the **complete corresponding source** for every binary
+release: clone
 upstream at the release tag, `git am` these patches, and the release's source tree is
 reproduced exactly. There is no additional proprietary component.

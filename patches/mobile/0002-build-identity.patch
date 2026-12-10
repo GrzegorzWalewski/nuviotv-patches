@@ -1,0 +1,68 @@
+From cc109845f3851bf325f92ad928b82647cc5105a2 Mon Sep 17 00:00:00 2001
+From: Grzojda <grzojda@gmail.com>
+Date: Thu, 10 Dec 2026 12:28:30 +0100
+Subject: [PATCH 2/2] build: separate identity, versioned versionCode, updater
+
+applicationIdSuffix .tvp on the full release flavor (installs beside official com.nuvio.app); versionCode = upstream*100+patchRevision (16401 > 164 on all four ABI outputs), versionName + " (patched)".
+
+The in-app updater is repointed to GrzegorzWalewski/nuviotv-patches.
+---
+ androidApp/build.gradle.kts                          | 12 ++++++++++--
+ .../app/features/updater/AppUpdaterRepository.kt     |  4 +++-
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index af5f417..8c20eb3 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -45,6 +45,11 @@ val releaseAppVersionName = providers.gradleProperty("nuvio.app.versionName").or
+ val releaseAppVersionCode = readXcconfigValue(appVersionConfigFile, "CURRENT_PROJECT_VERSION")
+     ?.toIntOrNull()
+     ?: error("CURRENT_PROJECT_VERSION is missing or invalid in ${appVersionConfigFile.path}")
++// Patched: upstream versionCode x 100 + patch revision, so every patched per-ABI output sorts
++// strictly above the corresponding official one (upstream has no per-output versionCode logic,
++// so all four ABI splits share defaultConfig.versionCode). Keep in sync with
++// patches/mobile/REVISION.
++val patchRevision = 1
+ val requestedTaskNames = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }
+ val buildsReleaseApks = requestedTaskNames.any {
+     it.startsWith("assemble", ignoreCase = true) && it.endsWith("Release", ignoreCase = true)
+@@ -70,8 +75,8 @@ android {
+         applicationId = "com.nuvio.app"
+         minSdk = libs.versions.android.minSdk.get().toInt()
+         targetSdk = libs.versions.android.targetSdk.get().toInt()
+-        versionCode = releaseAppVersionCode
+-        versionName = releaseAppVersionName
++        versionCode = releaseAppVersionCode * 100 + patchRevision
++        versionName = "$releaseAppVersionName (patched)"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+ 
+@@ -79,6 +84,9 @@ android {
+     productFlavors {
+         create("full") {
+             dimension = "distribution"
++            // Patched: a distinct application id so the patched APK installs beside the official
++            // app instead of replacing it (the playstore flavor stays com.nuvio.app).
++            applicationIdSuffix = ".tvp"
+         }
+         create("playstore") {
+             dimension = "distribution"
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
+index f90e8fe..0fd2bfe 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
+@@ -40,7 +40,9 @@ internal object AppUpdaterRepository {
+     suspend fun getLatestChannelUpdate(channel: UpdateChannel): Result<AppUpdate> = runCatching {
+         val response = httpRequestRaw(
+             method = "GET",
+-            url = "https://api.github.com/repos/NuvioMedia/NuvioMobile/${releasePath(channel)}",
++            // Patched: the updater polls the patch repository's releases (tags mirror
++            // upstream's exactly), so patched installs get patched updates.
++            url = "https://api.github.com/repos/GrzegorzWalewski/nuviotv-patches/${releasePath(channel)}",
+             headers = mapOf(
+                 "Accept" to "application/vnd.github+json",
+                 "User-Agent" to "NuvioMobile",
+-- 
+2.45.1.windows.1
+

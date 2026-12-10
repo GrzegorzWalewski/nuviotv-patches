@@ -10,7 +10,7 @@ on:
         required: false
         type: string
       patch_rev:
-        description: "Patch revision to stamp into versionCode (default: patches/REVISION, else 1)"
+        description: "Patch revision to stamp into versionCode (default: patches/tv/REVISION, else 1)"
         required: false
         type: number
 
@@ -71,10 +71,10 @@ jobs:
             fi
           fi
 
-          # patch revision: dispatch input -> patches/REVISION -> 1
+          # patch revision: dispatch input -> patches/tv/REVISION -> 1
           patch_rev="$DISPATCH_PATCH_REV"
           if [ -z "$patch_rev" ]; then
-            patch_rev="$(tr -d '[:space:]' < patches/REVISION || true)"
+            patch_rev="$(tr -d '[:space:]' < patches/tv/REVISION || true)"
           fi
           if [ -z "$patch_rev" ]; then
             patch_rev=1
@@ -129,9 +129,9 @@ jobs:
         run: |
           set -uo pipefail
           shopt -s nullglob
-          patch_files=("$GITHUB_WORKSPACE"/patches/*.patch)
+          patch_files=("$GITHUB_WORKSPACE"/patches/tv/*.patch)
           if [ "${#patch_files[@]}" -eq 0 ]; then
-            echo "No .patch files found under patches/" >&2
+            echo "No .patch files found under patches/tv/" >&2
             exit 1
           fi
           echo "Applying ${#patch_files[@]} patch(es) in lexical order:"
@@ -149,7 +149,7 @@ jobs:
               echo
               echo "This is the designed outcome of upstream drift: the last good release"
               echo "stays published and the installed old build keeps working. Rebase the"
-              echo "series in patches/, bump patches/REVISION, and re-dispatch."
+              echo "series in patches/tv/, bump patches/tv/REVISION, and re-dispatch."
               echo
               echo '<details><summary>git am --3way output</summary>'
               echo
@@ -359,10 +359,10 @@ jobs:
             echo "Patched build of NuvioTV release $TAG."
             echo
             echo "- Upstream versionCode: $UPSTREAM_VC"
-            echo "- Patch revision: $PATCH_REV (see patches/REVISION)"
+            echo "- Patch revision: $PATCH_REV (see patches/tv/REVISION)"
             echo "- Patched versionCode: $PATCH_VC (= upstream versionCode x 100 + patch revision)"
             echo "- Patches applied (in order):"
-            for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            for p in "$GITHUB_WORKSPACE"/patches/tv/*.patch; do
               echo "  - $(basename "$p")"
             done
             echo
@@ -399,7 +399,7 @@ jobs:
             echo
             echo "The last good release stays published and the installed old build keeps"
             echo "working -- that is the designed outcome. Check the run log; when upstream"
-            echo "drifted, rebase patches/, bump patches/REVISION, and re-dispatch."
+            echo "drifted, rebase patches/tv/, bump patches/tv/REVISION, and re-dispatch."
           } > "$RUNNER_TEMP/failure-issue.md"
           gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "$title" \

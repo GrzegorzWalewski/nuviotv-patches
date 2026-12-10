@@ -1,0 +1,76 @@
+From a2f24132a14db8c31c5f39c85a76e88cbc91c6de Mon Sep 17 00:00:00 2001
+From: Grzojda <grzojda@gmail.com>
+Date: Thu, 10 Dec 2026 12:21:22 +0100
+Subject: [PATCH 2/2] build: separate Windows identity for side-by-side install
+
+packageName/menuGroup Nuvio -> NuvioP, new windowsMsiUpgradeUuid (9e44d579-6bdb-4955-b9d9-7d111ccb6774) so the MSI installs beside the official app instead of upgrading over it, NuvioP MSI output names, ' (patched)' display versionName (MSI ProductVersion stays x.y.z).
+---
+ composeApp/build.gradle.kts | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
+index 9710d2a..6959085 100644
+--- a/composeApp/build.gradle.kts
++++ b/composeApp/build.gradle.kts
+@@ -482,7 +482,14 @@ val desktopReleaseVersionCode = (
+     ?.toIntOrNull()
+     ?: 1
+ val desktopReleasePackageVersion = jpackageCompatibleVersion(desktopReleaseVersionName)
+-val windowsMsiUpgradeUuid = "395990ee-9b8a-3548-922c-e7a23a495b8d"
++// Patched: the desktop release version name carries a suffix so patched builds are
++// distinguishable from official upstream ones; everything below that feeds jpackage's
++// ProductVersion keeps deriving from [desktopReleaseVersionName] and stays x.y.z numeric.
++val desktopDisplayVersionName = "$desktopReleaseVersionName (patched)"
++// Patched upgradeUuid — must differ from upstream 395990ee-9b8a-3548-922c-e7a23a495b8d so
++// installs land side-by-side (a shared upgradeUuid makes Windows treat the patched MSI as
++// an upgrade of the official install and replace it).
++val windowsMsiUpgradeUuid = "9e44d579-6bdb-4955-b9d9-7d111ccb6774"
+ val iosDistribution = (
+     providers.gradleProperty("nuvio.ios.distribution").orNull
+         ?: System.getenv("NUVIO_IOS_DISTRIBUTION")
+@@ -564,7 +571,7 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
+     localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties"))
+     appVersionName.set(releaseAppVersionName)
+     appVersionCode.set(releaseAppVersionCode)
+-    desktopAppVersionName.set(desktopReleaseVersionName)
++    desktopAppVersionName.set(desktopDisplayVersionName)
+     desktopAppVersionCode.set(desktopReleaseVersionCode)
+     supabaseUrl.set(runtimeConfigValue("NUVIO_SUPABASE_URL"))
+     supabaseAnonKey.set(runtimeConfigValue("NUVIO_SUPABASE_ANON_KEY"))
+@@ -1403,7 +1410,9 @@ compose.desktop {
+ 
+         nativeDistributions {
+             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb, TargetFormat.Rpm, TargetFormat.AppImage)
+-            packageName = "Nuvio"
++            // Patched: "NuvioP" so the patched MSI installs beside the official "Nuvio"
++            // package instead of upgrading over it.
++            packageName = "NuvioP"
+             packageVersion = desktopReleasePackageVersion
+             vendor = "Nuvio Media"
+             if (isMacHost) {
+@@ -1462,7 +1471,9 @@ compose.desktop {
+                 upgradeUuid = windowsMsiUpgradeUuid
+                 shortcut = true
+                 menu = true
+-                menuGroup = "Nuvio"
++                // Patched: matches the packageName so the Start-menu folder does not collide
++                // with the official install's.
++                menuGroup = "NuvioP"
+             }
+             linux {
+                 iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.png"))
+@@ -1542,8 +1553,9 @@ fun publishWindowsMsiOutput(release: Boolean) {
+ 
+     val distributionName = if (release) "main-release" else "main"
+     val outputDir = layout.buildDirectory.dir("compose/binaries/$distributionName/msi").get().asFile
+-    val finalMsi = outputDir.resolve("Nuvio-Windows-$windowsPlayerBridgeArch-$desktopReleaseVersionName.msi")
+-    val defaultMsi = outputDir.resolve("Nuvio-$desktopReleasePackageVersion.msi")
++    // Patched: NuvioP artifact names; the arch + version pattern stays as upstream's.
++    val finalMsi = outputDir.resolve("NuvioP-Windows-$windowsPlayerBridgeArch-$desktopDisplayVersionName.msi")
++    val defaultMsi = outputDir.resolve("NuvioP-$desktopReleasePackageVersion.msi")
+     val sourceMsi = defaultMsi.takeIf { it.exists() }
+         ?: finalMsi.takeIf { it.exists() }
+         ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
+-- 
+2.45.1.windows.1
+

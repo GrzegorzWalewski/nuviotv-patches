@@ -1,59 +1,27 @@
-# Patch series
+# Patches
 
-`git format-patch` mails, applied **in lexical order** with `git am --3way` on top of an
-upstream NuvioTV release tag. `REVISION` holds the current patch revision, which CI stamps
-into `versionCode` as `upstream versionCode x 100 + revision`.
+One directory per build target. Each target's directory carries that target's
+quilt-style git patch series (applied in lexical order with `git am --3way` onto a
+depth-1 clone of the upstream repo at the release tag) plus a `REVISION` file.
 
-## 0001-addon-skip-segments.patch — read skip segments from the addon stream behaviorHints
+| Directory  | Upstream                                           | Tag basis                                                  | Series                                                                    | REVISION |
+| ---------- | -------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------- | -------- |
+| `tv/`      | https://github.com/NuvioMedia/NuvioTV.git          | latest non-draft upstream release, or the dispatched tag  | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `2`      |
+| `mobile/`  | https://github.com/NuvioMedia/NuvioMobile.git      | same                                                       | lands next: `0001-addon-skip-segments.patch` + `0002-build-identity.patch` | `1`      |
+| `desktop/` | https://github.com/NuvioMedia/NuvioDesktop.git    | same                                                       | lands next: `0001-addon-skip-segments.patch` + `0002-build-identity.patch` | `1`      |
 
-Stremio addons can attach skip segments to stream rows (`behaviorHints.skipSegments` as
-`{type,start,end}` in seconds); the patched player prefers them over IntroDB lookups.
-11 files, +338/-4:
+## REVISION
 
-- `data/repository/AddonSkipSegmentStore.kt` (**new**) — in-memory `@Singleton` store
-  keyed by video id, filled right after the DTO mapping (first row carrying segments
-  wins), plus `AddonSkipSegmentStoreTest.kt` (**new**, `app/src/test`) covering the
-  store/lookup roundtrip, videoId-over-contentId precedence, defensive drops and the
-  Moshi parse of `behaviorHints.skipSegments`
-- `data/remote/dto/StreamResponseDto.kt` — `SkipSegmentDto` + `BehaviorHintsDto.skipSegments`
-- `data/repository/StreamRepositoryImpl.kt` — the fill hook in the addon stream pipeline
-- `ui/screens/player/PlayerRuntimeControllerObservers.kt` — internal player read hook
-  (`fetchSkipIntervals`), with the `skipIntroFetchedKey` handling mirrored so the
-  observer does not refetch
-- `core/player/ExternalPlaybackTracker.kt` — external player read hook
-  (`resolveSkipSegmentsJson`, behind the settings gate, same `{type,start,end}` JSON)
-- `data/local/StreamLinkCacheDataStore.kt` — `skipSegments` persisted into the cached
-  link blob (`save` gains `skipSegments`, `CachedStreamLink` carries them back)
-- `ui/screens/stream/StreamScreenViewModel.kt` — refill from the link cache in the
-  reuse-last-link restore branch
-- plus small glue: `PlayerRuntimeController.kt`, `PlayerRuntimeControllerStreams.kt`,
-  `PlayerViewModel.kt`
+`REVISION` = the patch revision of that target's series:
 
-## 0002-build-identity.patch — build identity for a patched distribution
+- **Android targets (`tv`, `mobile`):** the patched build stamps
+  `versionCode = upstream versionCode x 100 + REVISION` (the stamping is patch
+  `0002`'s job, so `REVISION` bumps with every patch-series change).
+- **`desktop`:** the Windows MSI has no Android `versionCode`; `REVISION` only
+  tracks the series itself — bump it whenever a patch changes.
 
-`app/build.gradle.kts` only, +10/-3:
+Per-target drift notes live in `patches/<target>/README.md`. `patches/tv/README.md`
+exists; the `mobile/` and `desktop/` ones land together with their patch series.
 
-- `versionCode` becomes overridable via the `patchVersionCode` gradle property (fallback
-  `108500` = upstream `1085` x 100 + rev 0), so CI can raise it above upstream without
-  touching `versionName`
-- `GITHUB_OWNER`/`GITHUB_REPO` build config reads `-PnuvioGithubOwner`/`-PnuvioGithubRepo`
-  (defaults `NuvioMedia`/`NuvioTV`), pointing the in-app updater at this repo's releases
-- `applicationIdSuffix ".tvp"` on the **FULL** flavor only — `com.nuvo.app` (playstore)
-  stays untouched so the patched build installs **beside** the official app
-
-## Upstream-drift hotspots
-
-These files change actively upstream; expect `git am --3way` to need a rebase here as
-upstream moves. When application fails in CI an issue is filed automatically — rebase
-the series in this repo, bump `REVISION`, and re-dispatch. The patches are based on the
-NuvioTV `dev` tip at authoring time; CI applies them onto release tags, so drift is
-expected and tolerated by design (the last good release stays published and the
-installed old build keeps working).
-
-- `PlayerRuntimeControllerObservers.kt`
-- `ExternalPlaybackTracker.kt`
-- `StreamRepositoryImpl.kt`
-- `StreamResponseDto.kt`
-- `StreamScreenViewModel.kt`
-- `StreamLinkCacheDataStore.kt`
-- `app/build.gradle.kts`
+Credential, keystore and release policies are target-independent — see the root
+[`README.md`](../README.md).

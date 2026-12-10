@@ -1,0 +1,423 @@
+name: Build Desktop Release
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream NuvioDesktop release tag to build (default: latest non-draft upstream release)"
+        required: false
+        type: string
+      patch_rev:
+        description: "Patch revision for the series (default: patches/desktop/REVISION, else 1)"
+        required: false
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    name: Build patched NuvioDesktop release
+    runs-on: windows-2022
+    steps:
+      - name: Check out this patch repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target upstream tag
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_REPO: NuvioMedia/NuvioDesktop
+          DISPATCH_TAG: ${{ inputs.upstream_tag }}
+          DISPATCH_PATCH_REV: ${{ inputs.patch_rev }}
+        run: |
+          set -euo pipefail
+
+          # (a) target tag: the dispatched input, else the latest NON-DRAFT upstream
+          #     release (prereleases included -- our releases mirror the upstream flags)
+          force=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ -n "$DISPATCH_TAG" ] || [ -n "$DISPATCH_PATCH_REV" ]; }; then
+            force=1
+          fi
+
+          tag="$DISPATCH_TAG"
+          if [ -z "$tag" ]; then
+            echo "No tag dispatched: resolving latest non-draft release of $UPSTREAM_REPO (prereleases included)"
+            tag="$(gh api "repos/$UPSTREAM_REPO/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name' | sort -V | tail -n 1)"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No non-draft release found upstream; nothing to do" >&2
+            exit 1
+          fi
+
+          prerelease="$(gh api "repos/$UPSTREAM_REPO/releases/tags/$tag" --jq '.prerelease' 2>/dev/null || true)"
+          if [ "$prerelease" != "true" ]; then
+            prerelease=false
+          fi
+
+          # (b) skip if this repo already released that tag, unless a dispatch input forces a rebuild
+          skip=0
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$force" = "1" ]; then
+              echo "Release $tag already exists here; dispatch inputs force a rebuild."
+            else
+              echo "Release $tag already exists here; skipping."
+              skip=1
+            fi
+          fi
+
+          # patch revision: dispatch input -> patches/desktop/REVISION -> 1
+          # (the Windows MSI has no Android versionCode; the revision only tracks the series)
+          patch_rev="$DISPATCH_PATCH_REV"
+          if [ -z "$patch_rev" ]; then
+            patch_rev="$(tr -d '[:space:]' < patches/desktop/REVISION || true)"
+          fi
+          if [ -z "$patch_rev" ]; then
+            patch_rev=1
+          fi
+
+          echo "tag=$tag"               >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"             >> "$GITHUB_OUTPUT"
+          echo "patch_rev=$patch_rev"   >> "$GITHUB_OUTPUT"
+
+      - name: Clone NuvioDesktop at the target tag
+        if: steps.resolve.outputs.skip != '1'
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" https://github.com/NuvioMedia/NuvioDesktop.git NuvioDesktop
+
+      - name: Fetch the Windows player runtime from Git LFS
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Windows player bridge runtimes are LFS objects: materialize them.
+          git lfs pull --include "composeApp/src/desktopMain/native/windows/runtime/**" --exclude=""
+          runtime_path="composeApp/src/desktopMain/native/windows/runtime/libmpv-2.dll"
+          if [ ! -f "$runtime_path" ]; then
+            echo "The bundled Windows libmpv runtime is missing." >&2
+            exit 1
+          fi
+          runtime_size="$(wc -c < "$runtime_path")"
+          if [ "$runtime_size" -lt 1000000 ]; then
+            echo "The bundled Windows libmpv runtime was not materialized from Git LFS." >&2
+            exit 1
+          fi
+
+      - name: Apply the patch series (git am --3way)
+        if: steps.resolve.outputs.skip != '1'
+        id: apply
+        working-directory: NuvioDesktop
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          patch_files=("$GITHUB_WORKSPACE"/patches/desktop/*.patch)
+          if [ "${#patch_files[@]}" -eq 0 ]; then
+            echo "No .patch files found under patches/desktop/" >&2
+            exit 1
+          fi
+          echo "Applying ${#patch_files[@]} patch(es) in lexical order:"
+          printf '  %s\n' "${patch_files[@]}"
+
+          git config user.name  "tvp-patch-bot"
+          git config user.email "tvp-patch-bot@users.noreply.github.com"
+
+          am_log="$RUNNER_TEMP/am.log"
+          if ! git am --3way "${patch_files[@]}" >"$am_log" 2>&1; then
+            git am --abort >/dev/null 2>&1 || true
+            cat "$am_log"
+            {
+              echo "The patch series failed to apply onto NuvioDesktop tag \`$TAG\`."
+              echo
+              echo "This is the designed outcome of upstream drift: the last good release"
+              echo "stays published and the installed old build keeps working. Rebase the"
+              echo "series in patches/desktop/, bump patches/desktop/REVISION, and re-dispatch."
+              echo
+              echo '<details><summary>git am --3way output</summary>'
+              echo
+              echo '```'
+              cat "$am_log"
+              echo '```'
+              echo
+              echo '</details>'
+            } > "$RUNNER_TEMP/issue-body.md"
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Patch application failed for $TAG" \
+              --body-file "$RUNNER_TEMP/issue-body.md" || true
+            echo "reported=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "reported=false" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 25 (temurin)
+        if: steps.resolve.outputs.skip != '1'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle
+        if: steps.resolve.outputs.skip != '1'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Generate local.properties and local.dev.properties
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: bash
+        env:
+          INTRODB_API_URL: ${{ vars.INTRODB_API_URL }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          SIMKL_APP_NAME: ${{ vars.SIMKL_APP_NAME }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+          TRAILER_API_URL: ${{ secrets.TRAILER_API_URL }}
+          IMDB_RATINGS_API_BASE_URL: ${{ secrets.IMDB_RATINGS_API_BASE_URL }}
+          AVATAR_PUBLIC_BASE_URL: ${{ secrets.AVATAR_PUBLIC_BASE_URL }}
+          UNIQUE_CONTRIBUTIONS_BASE_URL: ${{ secrets.UNIQUE_CONTRIBUTIONS_BASE_URL }}
+          PREMIUMIZE_CLIENT_ID: ${{ secrets.PREMIUMIZE_CLIENT_ID }}
+          SPONSOR_NAMES: ${{ secrets.SPONSOR_NAMES }}
+        run: |
+          set -euo pipefail
+          # Upstream reads these via localProperties.getProperty()/resolveProperty() from
+          # local.properties and local.dev.properties and bakes each into the build; several
+          # NUVIO_* keys read local.properties ONLY (no env fallback), so the file must carry
+          # the full set. The real values are PUBLIC: they ship as compiled string constants
+          # inside every official build. They are harvested from the official build of the
+          # release tag (tools/extract_buildconfig.py) and stored as repo secrets/variables.
+          # The ${VAR:-<gradle default>} fallbacks mirror the defaults in upstream gradle
+          # config so local.properties always carries the same value the official build
+          # would bake in.
+          # SENTRY_DSN is deliberately NOT set: patched-app crashes must not flow into
+          # the upstream Sentry project. Supplementary URL keys whose gradle defaults
+          # already equal the official values need no lines here.
+          {
+            echo "INTRODB_API_URL=${INTRODB_API_URL:-https://api.introdb.app/}"
+            echo "TMDB_API_KEY=${TMDB_API_KEY:-}"
+            echo "TRAKT_CLIENT_ID=${TRAKT_CLIENT_ID:-}"
+            echo "TRAKT_CLIENT_SECRET=${TRAKT_CLIENT_SECRET:-}"
+            echo "SIMKL_CLIENT_ID=${SIMKL_CLIENT_ID:-}"
+            echo "SIMKL_APP_NAME=${SIMKL_APP_NAME:-nuvio}"
+            echo "MDBLIST_CLIENT_ID=${MDBLIST_CLIENT_ID:-}"
+            echo "NUVIO_SUPABASE_URL=${NUVIO_SUPABASE_URL:-}"
+            echo "NUVIO_SUPABASE_ANON_KEY=${NUVIO_SUPABASE_ANON_KEY:-}"
+            echo "NUVIO_SUPABASE_FALLBACK_URL=${NUVIO_SUPABASE_FALLBACK_URL:-}"
+            echo "TRAILER_API_URL=${TRAILER_API_URL:-}"
+            echo "IMDB_RATINGS_API_BASE_URL=${IMDB_RATINGS_API_BASE_URL:-}"
+            echo "AVATAR_PUBLIC_BASE_URL=${AVATAR_PUBLIC_BASE_URL:-}"
+            echo "UNIQUE_CONTRIBUTIONS_BASE_URL=${UNIQUE_CONTRIBUTIONS_BASE_URL:-}"
+            echo "PREMIUMIZE_CLIENT_ID=${PREMIUMIZE_CLIENT_ID:-}"
+            echo "SPONSOR_NAMES=${SPONSOR_NAMES:-ragmehos.}"
+          } > local.properties
+          cp local.properties local.dev.properties
+          echo "Generated local.properties + local.dev.properties (values elided):"
+          sed 's/=.*/=<elided>/' local.properties
+
+      - name: Install WebView2 SDK
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: pwsh
+        env:
+          WEBVIEW2_VERSION: 1.0.4078.44
+        run: |
+          nuget install Microsoft.Web.WebView2 `
+            -Version $env:WEBVIEW2_VERSION `
+            -OutputDirectory "$env:RUNNER_TEMP\nuget" `
+            -DirectDownload `
+            -NonInteractive `
+            -NoCache
+
+          $webView2Root = Join-Path $env:RUNNER_TEMP "nuget\Microsoft.Web.WebView2.$env:WEBVIEW2_VERSION"
+          $loaderLibrary = Join-Path $webView2Root "build\native\x64\WebView2Loader.dll.lib"
+          if (-not (Test-Path $loaderLibrary)) {
+            throw "WebView2Loader.dll.lib was not found at $loaderLibrary"
+          }
+          "WEBVIEW2_ROOT=$webView2Root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # Confirmed against tag 0.1.42-alpha (verified green: 11 + 6 tests); no -x
+      # exclusions needed -- the WebView2 SDK + LFS runtimes are installed above.
+      - name: Unit-test the patched desktop app
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: pwsh
+        run: |
+          & .\gradlew.bat :composeApp:desktopTest `
+            --tests "com.nuvio.app.features.streams.AddonSkipSegmentStoreTest" `
+            --tests "com.nuvio.app.features.streams.AddonSkipSegmentsParsingTest"
+
+      - name: Build the patched MSI
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: pwsh
+        run: |
+          # No sentry upload (:desktopSentry:sentryUploadSourceBundleJava is skipped
+          # entirely): patched-app crashes must not flow into the upstream Sentry
+          # project (SENTRY_DSN stays empty).
+          & .\gradlew.bat `
+            :composeApp:packageReleaseMsi `
+            "-Pnuvio.webview2.dir=$env:WEBVIEW2_ROOT" `
+            "-Pcompose.desktop.packaging.checkJdkVendor=false" `
+            --no-configuration-cache `
+            --no-daemon `
+            --stacktrace
+
+      - name: Verify the MSI
+        if: steps.resolve.outputs.skip != '1'
+        working-directory: NuvioDesktop
+        shell: pwsh
+        run: |
+          # Patch 0002 changes the MSI output file name, so locate it by glob.
+          $msis = @(Get-ChildItem -Path "composeApp\build\compose\release-msis" -Filter "*.msi" -File)
+          if ($msis.Count -eq 0) {
+            throw "No MSI was produced under composeApp\build\compose\release-msis"
+          }
+          $msiPath = ($msis | Sort-Object -Property LastWriteTime | Select-Object -Last 1).FullName
+
+          $extractDir = Join-Path $env:RUNNER_TEMP "nuvio-msi-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $extractLog = Join-Path $env:RUNNER_TEMP "nuvio-msi-extract.log"
+          New-Item -ItemType Directory -Path $extractDir | Out-Null
+
+          $extractArguments = @(
+            "/a",
+            "`"$msiPath`"",
+            "/qn",
+            "TARGETDIR=`"$extractDir`"",
+            "/l*v",
+            "`"$extractLog`""
+          )
+          $extractProcess = Start-Process `
+            -FilePath msiexec.exe `
+            -ArgumentList $extractArguments `
+            -Wait `
+            -PassThru
+          if ($extractProcess.ExitCode -ne 0) {
+            Get-Content $extractLog -Tail 200
+            throw "MSI administrative extraction failed with exit code $($extractProcess.ExitCode)."
+          }
+
+          # Upstream CI (desktop-release.yml) locates the app JAR inside the extracted
+          # MSI with this same filter: patch 0002 changes build identity (package name,
+          # MSI output name, upgrade uuid) but NOT the app JAR name.
+          $appJar = Get-ChildItem $extractDir `
+            -Recurse `
+            -Filter "composeApp-desktop-*.jar" `
+            | Select-Object -First 1
+          if ($null -eq $appJar) {
+            throw "The extracted MSI does not contain the desktop application JAR."
+          }
+
+          $jarEntries = & jar tf $appJar.FullName
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not inspect the extracted desktop application JAR."
+          }
+          $requiredEntries = @(
+            "native/windows/player_bridge.dll",
+            "native/windows/libmpv-2.dll",
+            "native/windows/WebView2Loader.dll",
+            "native/windows/vcruntime140.dll",
+            "native/windows/msvcp140.dll",
+            "native/windows/runtime-files.txt",
+            "native/windows/nuvio_engine.dll"
+          )
+          foreach ($entry in $requiredEntries) {
+            if ($jarEntries -notcontains $entry) {
+              throw "The extracted MSI application is missing $entry"
+            }
+          }
+
+          $javaRuntimeJvm = Get-ChildItem $extractDir `
+            -Recurse `
+            -Filter "jvm.dll" `
+            | Where-Object { $_.FullName -match "[\\/]runtime[\\/]bin[\\/]server[\\/]jvm\.dll$" } `
+            | Select-Object -First 1
+          if ($null -eq $javaRuntimeJvm) {
+            throw "The extracted MSI does not contain the bundled Java runtime."
+          }
+
+          Get-Item $msiPath | Format-List Name, Length, LastWriteTime
+
+      - name: Publish the patched release under the exact upstream tag
+        if: steps.resolve.outputs.skip != '1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+          PATCH_REV: ${{ steps.resolve.outputs.patch_rev }}
+        run: |
+          set -euo pipefail
+          # Re-running a tag rebuilds the release in place: drop any existing one first.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists here; deleting and recreating in place."
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          fi
+          args=(--title "$TAG (patched)")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)   # mirror the upstream release flag
+          fi
+          {
+            echo "Patched build of NuvioDesktop release $TAG."
+            echo
+            echo "- Patch revision: $PATCH_REV (see patches/desktop/REVISION)"
+            echo "- Patches applied (in order):"
+            for p in "$GITHUB_WORKSPACE"/patches/desktop/*.patch; do
+              echo "  - $(basename "$p")"
+            done
+            echo
+            echo "- Windows x64 MSI; macOS and Linux are deliberately not built."
+            echo
+            echo "Release tags mirror upstream tags exactly so the in-app updater keeps working."
+            echo "Re-running a tag rebuilds this release in place: re-install manually."
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" "${args[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            NuvioDesktop/composeApp/build/compose/release-msis/*.msi
+
+      - name: Report the failure as an issue (deduped against the git-am issue)
+        if: failure() && steps.apply.outputs.reported != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -uo pipefail
+          tag="${TAG:-unknown}"
+          title="Patch build failed for $tag"
+          # do not stack issues across failed runs
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title $title" --json number --jq '.[0].number // empty' || true)"
+          if [ -n "$existing" ]; then
+            echo "Issue #$existing already tracks this failure; not filing a duplicate."
+            exit 0
+          fi
+          {
+            echo "The patched NuvioDesktop build pipeline failed (upstream tag: \`$tag\`)."
+            echo
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "The last good release stays published and the installed old build keeps"
+            echo "working -- that is the designed outcome. Check the run log; when upstream"
+            echo "drifted, rebase patches/desktop/, bump patches/desktop/REVISION, and re-dispatch."
+          } > "$RUNNER_TEMP/failure-issue.md"
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "$title" \
+            --body-file "$RUNNER_TEMP/failure-issue.md" || true

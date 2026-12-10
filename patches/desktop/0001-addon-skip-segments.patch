@@ -1,0 +1,693 @@
+From 1fc98bcd2a30f05f74dd7ad2cc3a4d05685e81d7 Mon Sep 17 00:00:00 2001
+From: Grzojda <grzojda@gmail.com>
+Date: Thu, 10 Dec 2026 12:21:19 +0100
+Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
+
+parse skipSegments from addon stream behaviorHints into StreamBehaviorHints, resolve null/negative ends against stream duration in AddonSkipSegmentStore, feed addon segments into the existing skip engine (internal player + external coordinator) alongside IntroDB.
+---
+ .../player/ExternalPlayerLaunchCoordinator.kt |  13 ++
+ .../player/PlayerScreenRuntimeEffects.kt      |  16 ++
+ .../features/streams/AddonSkipSegmentStore.kt |  87 +++++++
+ .../app/features/streams/StreamModels.kt      |  14 ++
+ .../app/features/streams/StreamParser.kt      |  24 ++
+ .../features/streams/StreamSearchSessions.kt  |  11 +
+ .../streams/AddonSkipSegmentStoreTest.kt      | 216 ++++++++++++++++++
+ .../streams/AddonSkipSegmentsParsingTest.kt   | 171 ++++++++++++++
+ 8 files changed, 552 insertions(+)
+ create mode 100644 composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
+ create mode 100644 composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
+ create mode 100644 composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
+
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
+index 94cabea..05184b8 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
+@@ -3,6 +3,7 @@ package com.nuvio.app.features.player
+ import com.nuvio.app.features.downloads.DownloadSubtitles
+ import com.nuvio.app.features.player.skip.SkipInterval
+ import com.nuvio.app.features.player.skip.SkipIntroRepository
++import com.nuvio.app.features.streams.AddonSkipSegmentStore
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
+@@ -112,6 +113,18 @@ private suspend fun resolveSkipSegmentsJson(
+     episode: Int?,
+     contentId: String?,
+ ): String? {
++    // Skip segments Stremio addons attach to stream rows take priority over the network
++    // providers. They live in memory only, so no timeout is needed; with none kept, the
++    // providers below take over as before. Without a stream duration a null end stretches to
++    // the rest of the episode and a negative one is dropped; the external player contract has
++    // no relative ends.
++    AddonSkipSegmentStore.lookup(
++        contentType = type,
++        videoId = videoId,
++        contentId = contentId,
++        durationSeconds = null,
++    )?.takeIf { it.isNotEmpty() }?.let { return it.toSkipSegmentsJson() }
++
+     val imdbFromContent = contentId?.takeIf { it.startsWith("tt") }
+     val intervals = skipResolveScope.async {
+         withTimeoutOrNull(SkipSegmentResolveTimeoutMs) {
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
+index 26dfda6..90c825f 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
+@@ -39,6 +39,7 @@ import com.nuvio.app.features.player.skip.internalSkipAction
+ import com.nuvio.app.features.player.skip.intervalsAtSeekPositions
+ import com.nuvio.app.features.servers.ServerPlayback
+ import com.nuvio.app.features.servers.ServerStreams
++import com.nuvio.app.features.streams.AddonSkipSegmentStore
+ import com.nuvio.app.features.streams.BingeGroupCacheRepository
+ import com.nuvio.app.features.streams.StreamLinkCacheRepository
+ import com.nuvio.app.features.debrid.DirectDebridPlayableResult
+@@ -690,6 +691,21 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
+ 
+         if (!playerSettingsUiState.skipIntroEnabled) return@LaunchedEffect
+ 
++        // Skip segments Stremio addons attach to stream rows take priority over the network
++        // providers below. They live in memory only, so no timeout is needed; with none kept,
++        // the regular providers take over as before.
++        val addonSkipIntervals = AddonSkipSegmentStore.lookup(
++            contentType = contentType ?: parentMetaType,
++            videoId = activeVideoId,
++            contentId = parentMetaId,
++            durationSeconds = playbackSnapshot.durationMs.takeIf { it > 0L }?.let { it / 1000.0 },
++        )
++        if (!addonSkipIntervals.isNullOrEmpty()) {
++            apiSkipIntervals = addonSkipIntervals
++            recomputeMergedSkipIntervals()
++            return@LaunchedEffect
++        }
++
+         if ((contentType ?: parentMetaType).equals("movie", ignoreCase = true)) {
+             val api = SkipIntroRepository.getMovieSkipIntervals(parentMetaId, activeVideoId)
+             apiSkipIntervals = api
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
+new file mode 100644
+index 0000000..54ab38e
+--- /dev/null
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
+@@ -0,0 +1,87 @@
++package com.nuvio.app.features.streams
++
++import com.nuvio.app.features.player.skip.SkipInterval
++import kotlinx.atomicfu.atomic
++
++private const val ADDON_PROVIDER = "addon"
++
++/**
++ * Keeps the skip segments Stremio addons attach to stream rows (`behaviorHints.skipSegments`).
++ *
++ * Filled while addon stream responses are parsed (the first stream row carrying segments wins)
++ * and read by the internal player runtime and the external player launch coordinator, which only
++ * see mapped stream models. Entries are keyed by the stream request that produced them:
++ * `"$contentType:$effectiveId"`, with the effective id the request used (videoId, else contentId).
++ * Addon segments take priority over the network skip providers (IntroDB and friends); with none
++ * kept, those providers take over as before.
++ */
++object AddonSkipSegmentStore {
++
++    // Immutable snapshots swapped atomically: addon searches fill the map from parallel tasks.
++    private val segmentsByKey = atomic(emptyMap<String, List<AddonSkipSegment>>())
++
++    /** Keeps [segments] for the stream request identified by [contentType]/[videoId]/[contentId]. */
++    fun store(
++        contentType: String?,
++        videoId: String?,
++        contentId: String?,
++        segments: List<AddonSkipSegment>,
++    ) {
++        val cacheKey = key(contentType, videoId, contentId)
++        while (true) {
++            val current = segmentsByKey.value
++            // A request without segments must not keep stale ones from an earlier response.
++            val updated =
++                if (segments.isEmpty()) current - cacheKey
++                else current + (cacheKey to segments)
++            if (segmentsByKey.compareAndSet(current, updated)) return
++        }
++    }
++
++    /**
++     * Returns the segments kept for the request, resolved into absolute seconds against
++     * [durationSeconds] — a null `end` runs to the end of the episode and a negative one counts
++     * from it (`duration + end`) — or null when nothing was kept for it.
++     */
++    fun lookup(
++        contentType: String?,
++        videoId: String?,
++        contentId: String?,
++        durationSeconds: Double?,
++    ): List<SkipInterval>? {
++        val segments = segmentsByKey.value[key(contentType, videoId, contentId)] ?: return null
++        return segments.mapNotNull { it.toSkipIntervalOrNull(durationSeconds) }
++            .takeIf { it.isNotEmpty() }
++    }
++
++    fun clear() {
++        segmentsByKey.value = emptyMap()
++    }
++
++    private fun key(contentType: String?, videoId: String?, contentId: String?): String {
++        val effectiveId = videoId?.takeIf { it.isNotBlank() } ?: contentId.orEmpty()
++        return "${contentType.orEmpty()}:$effectiveId"
++    }
++}
++
++/**
++ * Resolves a raw [AddonSkipSegment] into a [SkipInterval]. A null `end` runs to the end of the
++ * episode — the stream's [durationSeconds] when known — and a negative `end` counts from it
++ * (`duration + end`); without a known duration a null end stretches to the whole rest of the
++ * episode while a negative one cannot be anchored and is dropped. Malformed rows are dropped,
++ * never thrown.
++ */
++internal fun AddonSkipSegment.toSkipIntervalOrNull(durationSeconds: Double?): SkipInterval? {
++    if (!start.isFinite() || start < 0.0) return null
++    val type = type.trim().takeIf { it.isNotEmpty() } ?: return null
++    val rawEnd = end
++    val resolvedEnd = when {
++        rawEnd == null -> durationSeconds?.takeIf { it.isFinite() && it > start } ?: Double.MAX_VALUE
++        rawEnd < 0.0 ->
++            durationSeconds
++                ?.let { it + rawEnd }
++                ?.takeIf { resolved -> resolved.isFinite() && resolved > start }
++        else -> rawEnd.takeIf { it.isFinite() && it > start }
++    } ?: return null
++    return SkipInterval(startTime = start, endTime = resolvedEnd, type = type, provider = ADDON_PROVIDER)
++}
+\ No newline at end of file
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
+index e8456a1..d6fd588 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
+@@ -229,6 +229,18 @@ fun StreamItem.isSelectableForPlayback(debridEnabled: Boolean): Boolean =
+         (AppFeaturePolicy.p2pEnabled && needsLocalDebridResolve && p2pInfoHash != null) ||
+         (debridEnabled && isAddonDebridCandidate)
+ 
++/**
++ * A skip segment a Stremio addon attaches to a stream row (`behaviorHints.skipSegments`):
++ * `start` and `end` are seconds; a null `end` runs to the end of the episode and a negative
++ * one counts from it (`duration + end`). Resolved against the stream duration by
++ * [AddonSkipSegmentStore.lookup].
++ */
++data class AddonSkipSegment(
++    val start: Double,
++    val end: Double?,
++    val type: String,
++)
++
+ data class StreamBehaviorHints(
+     val bingeGroup: String? = null,
+     val notWebReady: Boolean = false,
+@@ -238,6 +250,8 @@ data class StreamBehaviorHints(
+     val proxyHeaders: StreamProxyHeaders? = null,
+     // ClearKey DRM pairs as `kid:key,kid:key` (hex), see [toStreamClearKeys].
+     val clearKeys: String? = null,
++    // Skip segments Stremio addons attach to this stream row, see [AddonSkipSegment].
++    val skipSegments: List<AddonSkipSegment> = emptyList(),
+ )
+ 
+ data class StreamProxyHeaders(
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
+index d62b4f0..0d333a1 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
+@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
+ import kotlinx.serialization.json.JsonPrimitive
+ import kotlinx.serialization.json.booleanOrNull
+ import kotlinx.serialization.json.contentOrNull
++import kotlinx.serialization.json.doubleOrNull
+ import kotlinx.serialization.json.intOrNull
+ import kotlinx.serialization.json.jsonObject
+ import kotlinx.serialization.json.jsonPrimitive
+@@ -66,6 +67,7 @@ object StreamParser {
+                     filename = hintsObj?.string("filename"),
+                     proxyHeaders = proxyHeaders,
+                     clearKeys = hintsObj?.get("clearKeys").toStreamClearKeys(),
++                    skipSegments = hintsObj.skipSegments(),
+                 ),
+             )
+         }
+@@ -84,6 +86,11 @@ object StreamParser {
+             primitive.longOrNull ?: primitive.contentOrNull?.toLongOrNull()
+         }
+ 
++    private fun JsonObject.double(name: String): Double? =
++        this[name]?.jsonPrimitive?.let { primitive ->
++            primitive.doubleOrNull ?: primitive.contentOrNull?.toDoubleOrNull()
++        }
++
+     private fun JsonObject.boolean(name: String): Boolean? =
+         this[name]?.jsonPrimitive?.booleanOrNull
+ 
+@@ -107,6 +114,23 @@ object StreamParser {
+                 ?.let { key to it }
+         }.toMap()
+ 
++    // Skip segments Stremio addons attach to stream rows: start/end are seconds, end may be
++    // null (to the end of the episode) or negative (relative to its duration) and is resolved
++    // against the stream duration by AddonSkipSegmentStore.lookup.
++    private fun JsonObject?.skipSegments(): List<AddonSkipSegment> {
++        val array = this?.get("skipSegments") as? JsonArray ?: return emptyList()
++        return array.mapNotNull { element ->
++            val obj = element as? JsonObject ?: return@mapNotNull null
++            val type = obj.string("type")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
++            val start = obj.double("start")?.takeIf { it.isFinite() && it >= 0.0 } ?: return@mapNotNull null
++            AddonSkipSegment(
++                start = start,
++                end = obj.double("end")?.takeIf { it.isFinite() },
++                type = type,
++            )
++        }
++    }
++
+     private fun JsonObject.toProxyHeaders(): StreamProxyHeaders? {
+         val requestHeaders = objectValue("request")?.stringMap().orEmpty().takeIf { it.isNotEmpty() }
+         val responseHeaders = objectValue("response")?.stringMap().orEmpty().takeIf { it.isNotEmpty() }
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
+index 04ab67a..b8fce71 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
+@@ -257,6 +257,17 @@ private fun CoroutineScope.launchStreamSearchTasks(
+             }.fold(
+                 onSuccess = { streams ->
+                     log.d { "Got ${streams.size} streams from ${addon.addonName}" }
++                    // Keep the skip segments the addon attached to its stream rows for the players.
++                    // Rows may repeat the same hints: the first row that carries segments wins.
++                    streams.firstNotNullOfOrNull { row -> row.behaviorHints.skipSegments.takeIf { it.isNotEmpty() } }
++                        ?.let { segments ->
++                            AddonSkipSegmentStore.store(
++                                contentType = targets.type,
++                                videoId = targets.videoId,
++                                contentId = targets.videoId,
++                                segments = segments,
++                            )
++                        }
+                     AddonStreamGroup(addon.addonName, addon.addonId, streams, isLoading = false)
+                 },
+                 onFailure = { error ->
+diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
+new file mode 100644
+index 0000000..5b9b7ac
+--- /dev/null
++++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
+@@ -0,0 +1,216 @@
++package com.nuvio.app.features.streams
++
++import com.nuvio.app.features.player.skip.SkipInterval
++import kotlin.test.BeforeTest
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++class AddonSkipSegmentStoreTest {
++
++    private val store = AddonSkipSegmentStore
++
++    @BeforeTest
++    fun setUp() {
++        store.clear()
++    }
++
++    @Test
++    fun `stored segments are looked up by the videoId key`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = "tt0111161",
++            segments = listOf(
++                AddonSkipSegment(start = 52.4, end = 98.1, type = "intro"),
++                AddonSkipSegment(start = 2400.0, end = 2450.5, type = "outro"),
++            ),
++        )
++
++        assertEquals(
++            listOf(
++                SkipInterval(startTime = 52.4, endTime = 98.1, type = "intro", provider = "addon"),
++                SkipInterval(startTime = 2400.0, endTime = 2450.5, type = "outro", provider = "addon"),
++            ),
++            store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null),
++        )
++    }
++
++    @Test
++    fun `videoId takes precedence over contentId`() {
++        store.store(
++            contentType = "series",
++            videoId = null,
++            contentId = "tt0903744",
++            segments = listOf(AddonSkipSegment(start = 40.0, end = 110.0, type = "intro")),
++        )
++
++        // Stored under the contentId, found again by it.
++        assertEquals(
++            listOf(SkipInterval(40.0, 110.0, "intro", "addon")),
++            store.lookup(contentType = "series", videoId = null, contentId = "tt0903744", durationSeconds = null),
++        )
++        // A non-blank videoId replaces the contentId in the key, so a different videoId misses.
++        assertNull(
++            store.lookup(
++                contentType = "series", videoId = "tt0903744:1:1", contentId = "tt0903744", durationSeconds = null,
++            ),
++        )
++    }
++
++    @Test
++    fun `malformed entries are dropped without throwing`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(
++                AddonSkipSegment(start = 1.0, end = 2.0, type = ""), // blank type
++                AddonSkipSegment(start = 1.0, end = 2.0, type = "   "), // blank type
++                AddonSkipSegment(start = Double.NaN, end = 2.0, type = "intro"), // not finite
++                AddonSkipSegment(start = -1.0, end = 2.0, type = "intro"), // negative start
++                AddonSkipSegment(start = 1.0, end = 0.0, type = "intro"), // end <= start
++                AddonSkipSegment(start = 1.0, end = 2.0, type = "intro"), // the one valid row
++            ),
++        )
++
++        assertEquals(
++            listOf(SkipInterval(1.0, 2.0, "intro", "addon")),
++            store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null),
++        )
++    }
++
++    @Test
++    fun `a segments list with no resolvable entry is not kept`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(AddonSkipSegment(start = 1.0, end = 0.0, type = "intro")),
++        )
++
++        assertNull(store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null))
++    }
++
++    @Test
++    fun `storing an empty list drops the entry instead of keeping it stale`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(AddonSkipSegment(start = 1.0, end = 2.0, type = "intro")),
++        )
++        // A later response without segments must not keep the earlier one alive.
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = emptyList(),
++        )
++
++        assertNull(store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null))
++    }
++
++    @Test
++    fun `clear empties the store`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = null,
++            segments = listOf(AddonSkipSegment(start = 1.0, end = 2.0, type = "intro")),
++        )
++        store.clear()
++
++        assertNull(store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null))
++    }
++
++    @Test
++    fun `a null end resolves against the stream duration`() {
++        store.store(
++            contentType = "series",
++            videoId = "tt0903744:1:1",
++            contentId = "tt0903744",
++            segments = listOf(AddonSkipSegment(start = 2380.0, end = null, type = "outro")),
++        )
++
++        assertEquals(
++            listOf(SkipInterval(2380.0, 2400.0, "outro", "addon")),
++            store.lookup(
++                contentType = "series", videoId = "tt0903744:1:1", contentId = null, durationSeconds = 2400.0,
++            ),
++        )
++    }
++
++    @Test
++    fun `a null end without a known duration stretches to the episode end`() {
++        store.store(
++            contentType = "series",
++            videoId = "tt0903744:1:1",
++            contentId = null,
++            segments = listOf(AddonSkipSegment(start = 2380.0, end = null, type = "outro")),
++        )
++
++        val resolved = store.lookup(
++            contentType = "series", videoId = "tt0903744:1:1", contentId = null, durationSeconds = null,
++        )
++
++        assertEquals(Double.MAX_VALUE, resolved?.single()?.endTime)
++    }
++
++    @Test
++    fun `a negative end resolves as duration plus value`() {
++        store.store(
++            contentType = "series",
++            videoId = "tt0903744:1:1",
++            contentId = null,
++            segments = listOf(AddonSkipSegment(start = 2350.0, end = -30.0, type = "outro")),
++        )
++
++        assertEquals(
++            listOf(SkipInterval(2350.0, 2370.0, "outro", "addon")),
++            store.lookup(
++                contentType = "series", videoId = "tt0903744:1:1", contentId = null, durationSeconds = 2400.0,
++            ),
++        )
++    }
++
++    @Test
++    fun `a negative end without a known duration is dropped`() {
++        store.store(
++            contentType = "series",
++            videoId = "tt0903744:1:1",
++            contentId = null,
++            segments = listOf(
++                AddonSkipSegment(start = 2350.0, end = -30.0, type = "outro"),
++                AddonSkipSegment(start = 40.0, end = 110.0, type = "intro"),
++            ),
++        )
++
++        // Only the literal segment survives; the relative one cannot be anchored.
++        assertEquals(
++            listOf(SkipInterval(40.0, 110.0, "intro", "addon")),
++            store.lookup(
++                contentType = "series", videoId = "tt0903744:1:1", contentId = null, durationSeconds = null,
++            ),
++        )
++    }
++
++    @Test
++    fun `entries are isolated per content type`() {
++        store.store(
++            contentType = "movie",
++            videoId = "tt0111161",
++            contentId = "tt0111161",
++            segments = listOf(AddonSkipSegment(start = 1.0, end = 2.0, type = "intro")),
++        )
++
++        assertNull(
++            store.lookup(contentType = "series", videoId = "tt0111161", contentId = null, durationSeconds = null),
++        )
++        assertTrue(
++            store.lookup(contentType = "movie", videoId = "tt0111161", contentId = null, durationSeconds = null)!!
++                .isNotEmpty(),
++        )
++    }
++}
+\ No newline at end of file
+diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
+new file mode 100644
+index 0000000..2eff6df
+--- /dev/null
++++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
+@@ -0,0 +1,171 @@
++package com.nuvio.app.features.streams
++
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertTrue
++
++class AddonSkipSegmentsParsingTest {
++
++    private fun parsePayload(payload: String): List<StreamItem> =
++        StreamParser.parse(payload = payload, addonName = "Addon", addonId = "addon.id")
++
++    @Test
++    fun `parse keeps skipSegments and unknown keys are ignored`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/video.mp4",
++                  "name": "1080p",
++                  "behaviorHints": {
++                    "notWebReady": true,
++                    "unknownHint": "ignored",
++                    "skipSegments": [
++                      {"type": "intro", "start": 52.4, "end": 98.1, "confidence": 0.9},
++                      {"type": "post-credits", "start": 2480.25, "end": 2500.0}
++                    ]
++                  }
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        val segments = streams.single().behaviorHints.skipSegments
++        assertEquals(listOf("intro", "post-credits"), segments.map { it.type })
++        assertEquals(52.4, segments[0].start)
++        assertEquals(98.1, segments[0].end)
++        assertEquals(2480.25, segments[1].start)
++        assertEquals(2500.0, segments[1].end)
++        assertTrue(streams.single().behaviorHints.notWebReady)
++    }
++
++    @Test
++    fun `parse keeps null ends as null and negative ends as negative`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/video.mp4",
++                  "behaviorHints": {
++                    "skipSegments": [
++                      {"type": "outro", "start": 2380.0, "end": null},
++                      {"type": "mixed-ed", "start": 2350.0, "end": -30.0}
++                    ]
++                  }
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        val segments = streams.single().behaviorHints.skipSegments
++        assertEquals(2, segments.size)
++        assertEquals(2380.0, segments[0].start)
++        assertEquals(null, segments[0].end)
++        assertEquals(2350.0, segments[1].start)
++        assertEquals(-30.0, segments[1].end)
++    }
++
++    @Test
++    fun `parse without skipSegments yields an empty list`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/v.mp4",
++                  "behaviorHints": {"notWebReady": true}
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        assertTrue(streams.single().behaviorHints.skipSegments.isEmpty())
++        assertEquals("https://example.com/v.mp4", streams.single().url)
++    }
++
++    @Test
++    fun `parse drops malformed skip segments without throwing`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/video.mp4",
++                  "behaviorHints": {
++                    "skipSegments": [
++                      {"start": 1.0, "end": 2.0},
++                      {"type": "   ", "start": 1.0, "end": 2.0},
++                      {"type": "intro", "end": 2.0},
++                      {"type": "intro", "start": -5.0, "end": 2.0},
++                      {"type": "intro", "start": 1e999},
++                      {"type": "intro", "start": 1.0, "end": 2.0}
++                    ]
++                  }
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        val segments = streams.single().behaviorHints.skipSegments
++        assertEquals(1, segments.size)
++        assertEquals("intro", segments[0].type)
++        assertEquals(1.0, segments[0].start)
++        assertEquals(2.0, segments[0].end)
++    }
++
++    @Test
++    fun `parse treats a non-array skipSegments as no segments`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/video.mp4",
++                  "behaviorHints": {"skipSegments": "nope"}
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        assertTrue(streams.single().behaviorHints.skipSegments.isEmpty())
++    }
++
++    @Test
++    fun `parse keeps the first row carrying segments and other hints intact`() {
++        val streams = parsePayload(
++            """
++            {
++              "streams": [
++                {
++                  "url": "https://example.com/a.mp4",
++                  "behaviorHints": {
++                    "bingeGroup": "addon-1080p",
++                    "videoHash": "abc",
++                    "skipSegments": [{"type": "intro", "start": 10.0, "end": 20.0}]
++                  }
++                },
++                {
++                  "url": "https://example.com/b.mp4",
++                  "behaviorHints": {
++                    "skipSegments": [{"type": "outro", "start": 50.0, "end": 60.0}]
++                  }
++                }
++              ]
++            }
++            """.trimIndent(),
++        )
++
++        assertEquals(2, streams.size)
++        assertEquals("addon-1080p", streams[0].behaviorHints.bingeGroup)
++        assertEquals("abc", streams[0].behaviorHints.videoHash)
++        assertEquals(listOf("intro"), streams[0].behaviorHints.skipSegments.map { it.type })
++        assertEquals(listOf("outro"), streams[1].behaviorHints.skipSegments.map { it.type })
++    }
++}
+\ No newline at end of file
+-- 
+2.45.1.windows.1
+
