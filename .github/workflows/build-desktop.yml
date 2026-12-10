@@ -252,8 +252,14 @@ jobs:
           }
           "WEBVIEW2_ROOT=$webView2Root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # Confirmed against tag 0.1.42-alpha (verified green: 11 + 6 tests); no -x
-      # exclusions needed -- the WebView2 SDK + LFS runtimes are installed above.
+      # Confirmed against tag 0.1.42-alpha (verified green: 11 + 6 tests locally
+      # with the same -x exclusion). The JVM unit tests never load the native
+      # player bridge, and buildWindowsPlayerBridge cannot run in this step: the
+      # WebView2 SDK lives in $RUNNER_TEMP (only the packaging step wires it via
+      # -Pnuvio.webview2.dir), and the Exec-type task also refuses to serialize
+      # under the configuration cache. Upstream's packaging step sidesteps both
+      # with --no-configuration-cache; excluding the task from the test run is
+      # the equivalent minimal fix.
       - name: Unit-test the patched desktop app
         if: steps.resolve.outputs.skip != '1'
         working-directory: NuvioDesktop
@@ -261,7 +267,8 @@ jobs:
         run: |
           & .\gradlew.bat :composeApp:desktopTest `
             --tests "com.nuvio.app.features.streams.AddonSkipSegmentStoreTest" `
-            --tests "com.nuvio.app.features.streams.AddonSkipSegmentsParsingTest"
+            --tests "com.nuvio.app.features.streams.AddonSkipSegmentsParsingTest" `
+            -x :composeApp:buildWindowsPlayerBridge
 
       - name: Build the patched MSI
         if: steps.resolve.outputs.skip != '1'
