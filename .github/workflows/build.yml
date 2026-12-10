@@ -209,26 +209,49 @@ jobs:
           TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
           SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
           SIMKL_APP_NAME: ${{ vars.SIMKL_APP_NAME }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
           NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
           NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
           NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+          TRAILER_API_URL: ${{ secrets.TRAILER_API_URL }}
+          IMDB_RATINGS_API_BASE_URL: ${{ secrets.IMDB_RATINGS_API_BASE_URL }}
+          AVATAR_PUBLIC_BASE_URL: ${{ secrets.AVATAR_PUBLIC_BASE_URL }}
+          UNIQUE_CONTRIBUTIONS_BASE_URL: ${{ secrets.UNIQUE_CONTRIBUTIONS_BASE_URL }}
+          PREMIUMIZE_CLIENT_ID: ${{ secrets.PREMIUMIZE_CLIENT_ID }}
+          SPONSOR_NAMES: ${{ secrets.SPONSOR_NAMES }}
         run: |
           set -euo pipefail
-          # Upstream reads these via resolveProperty()/localProperties.getProperty() from
-          # local.properties and local.dev.properties. Real upstream credentials are
-          # gitignored there and are NOT harvested here: auth-bound services (Trakt,
-          # SimKL, Supabase account login/cloud sync) run degraded by design; IntroDB
-          # carries the skip-segment use case with its public default API URL.
+          # Upstream reads these via localProperties.getProperty()/resolveProperty() from
+          # local.properties and local.dev.properties and bakes each into a BuildConfig
+          # field. The real values are PUBLIC: they ship as compiled string constants
+          # inside every official NuvioTV APK. They are harvested from the official APK
+          # of the release tag (tools/extract_buildconfig.py) and stored as repo
+          # secrets/variables. The ${VAR:-<gradle default>} fallbacks mirror the defaults
+          # in upstream app/build.gradle.kts so local.properties always carries the same
+          # value the official build would bake in.
+          # SENTRY_DSN is deliberately NOT set: patched-app crashes must not flow into
+          # the upstream Sentry project. TRAKT_API_URL / TRAKT_REDIRECT_URI /
+          # TV_LOGIN_WEB_BASE_URL / DEVICE_LOGIN_WEB_BASE_URL / SUPPORTERS_API_BASE_URL /
+          # SUPPORT_URL need no lines here: their gradle defaults already equal the
+          # official values. PARENTAL_GUIDE_API_URL / PLAYBACK_REPORTS_BASE_URL are empty
+          # in the official build (and PARENTAL_GUIDE_API_URL is unused by app code).
           {
-            echo "INTRODB_API_URL=${INTRODB_API_URL:-https://api.introdb.app}"
+            echo "INTRODB_API_URL=${INTRODB_API_URL:-https://api.introdb.app/}"
             echo "TMDB_API_KEY=${TMDB_API_KEY:-}"
             echo "TRAKT_CLIENT_ID=${TRAKT_CLIENT_ID:-}"
             echo "TRAKT_CLIENT_SECRET=${TRAKT_CLIENT_SECRET:-}"
             echo "SIMKL_CLIENT_ID=${SIMKL_CLIENT_ID:-}"
-            echo "SIMKL_APP_NAME=${SIMKL_APP_NAME:-}"
+            echo "SIMKL_APP_NAME=${SIMKL_APP_NAME:-nuvio}"
+            echo "MDBLIST_CLIENT_ID=${MDBLIST_CLIENT_ID:-}"
             echo "NUVIO_SUPABASE_URL=${NUVIO_SUPABASE_URL:-}"
             echo "NUVIO_SUPABASE_ANON_KEY=${NUVIO_SUPABASE_ANON_KEY:-}"
             echo "NUVIO_SUPABASE_FALLBACK_URL=${NUVIO_SUPABASE_FALLBACK_URL:-}"
+            echo "TRAILER_API_URL=${TRAILER_API_URL:-}"
+            echo "IMDB_RATINGS_API_BASE_URL=${IMDB_RATINGS_API_BASE_URL:-}"
+            echo "AVATAR_PUBLIC_BASE_URL=${AVATAR_PUBLIC_BASE_URL:-}"
+            echo "UNIQUE_CONTRIBUTIONS_BASE_URL=${UNIQUE_CONTRIBUTIONS_BASE_URL:-}"
+            echo "PREMIUMIZE_CLIENT_ID=${PREMIUMIZE_CLIENT_ID:-}"
+            echo "SPONSOR_NAMES=${SPONSOR_NAMES:-ragmehos.}"
           } > local.properties
           cp local.properties local.dev.properties
           echo "Generated local.properties + local.dev.properties (values elided):"

@@ -45,10 +45,16 @@ build lives at `com.nuvo.app.tvp` while the playstore flavor stays `com.nuvo.app
 patched APK is also signed with a different key, so it installs **beside** the official
 app instead of replacing it.
 
-## Secrets
+## Secrets & runtime credentials
 
-The workflow reads repo secrets/variables only to build and sign; nothing here talks to
-upstream infrastructure.
+The workflow needs secrets to **build and sign**, and the **same runtime `BuildConfig`
+values the official APK ships** to make login/sync work. Those runtime values are
+**public**: upstream bakes them as compiled string constants into every shipped APK, and
+this repo harvests them from the official APK of the release tag (see
+*Re-harvesting credentials* below).
+
+**Signing** (repo secrets; gradle defaults verified in upstream
+`app/build.gradle.kts:123-130` and the `signingConfigs` release block ~`:222`):
 
 | Name | Where | Required | Meaning |
 | ---- | ---- | -------- | ------- |
@@ -57,21 +63,47 @@ upstream infrastructure.
 | `NUVIO_RELEASE_KEY_ALIAS` | secret | no | signing key alias (gradle default `nuviotv`) |
 | `NUVIO_RELEASE_KEY_PASSWORD` | secret | no | key password (gradle default `815787`) |
 | `NUVIO_RELEASE_STORE_PASSWORD` | secret | no | store password (gradle default `815787`) |
-| `INTRODB_API_URL` | variable | no | defaults to `https://api.introdb.app` |
-| `TMDB_API_KEY` | secret | no | optional |
-| `TRAKT_*` / `SIMKL_*` / `NUVIO_SUPABASE_*` | secrets | no | written into `local.properties`/`local.dev.properties` as **empty placeholders** |
 
-**Only `NUVIO_KEYSTORE_BASE64` and the `NUVIO_RELEASE_*` passwords are meaningful.**
-The rest are placeholders the build accepts; the gradle defaults (store file
-`../nuviotv.jks` relative to `app/`, alias `nuviotv`, passwords `815787`) were verified
-in upstream `app/build.gradle.kts:123-130` (release signing values, read from
-`NUVIO_RELEASE_*` env vars) and the `signingConfigs` release block (~`:222`).
+**Runtime `BuildConfig` values** (harvested from the official APK, stored as repo
+secrets except `INTRODB_API_URL` which is a variable):
+
+`INTRODB_API_URL`, `NUVIO_SUPABASE_URL`, `NUVIO_SUPABASE_ANON_KEY`,
+`NUVIO_SUPABASE_FALLBACK_URL`, `TMDB_API_KEY`, `TRAKT_CLIENT_ID`,
+`TRAKT_CLIENT_SECRET`, `SIMKL_CLIENT_ID`, `MDBLIST_CLIENT_ID`, `TRAILER_API_URL`,
+`IMDB_RATINGS_API_BASE_URL`, `AVATAR_PUBLIC_BASE_URL`,
+`UNIQUE_CONTRIBUTIONS_BASE_URL`, `PREMIUMIZE_CLIENT_ID`, `SPONSOR_NAMES`.
+
+The workflow writes them into `local.properties`/`local.dev.properties` with
+`${VAR:-<gradle default>}` fallbacks mirroring upstream's `app/build.gradle.kts`
+defaults, so the patched build bakes in exactly the values the official build does.
+
+**Deliberately not set:** `SENTRY_DSN` (patched-app crashes must not reach the upstream
+Sentry project) and `GITHUB_OWNER`/`GITHUB_REPO` (the in-app updater intentionally
+points at this repo for updates). `TRAKT_API_URL`, `TRAKT_REDIRECT_URI`,
+`TV_LOGIN_WEB_BASE_URL`, `DEVICE_LOGIN_WEB_BASE_URL`, `SUPPORTERS_API_BASE_URL` and
+`SUPPORT_URL` need no entries either: their gradle defaults already equal the official
+values, and keys absent from `local.properties` fall back to those defaults.
+
+### Re-harvesting credentials
+
+If upstream rotates a credential, re-harvest from the official APK of the tag:
+
+```bash
+gh release download <tag> --repo NuvioMedia/NuvioTV --pattern "app-full-arm64-v8a-release.apk" --dir <tmp>
+python tools/extract_buildconfig.py <tmp>/app-full-arm64-v8a-release.apk
+```
+
+then re-set the affected repo secrets (`gh secret set <NAME> --body '<value>'`,
+`gh variable set INTRODB_API_URL --body '<value>'`) and re-dispatch the build. R8
+inlines the `BuildConfig` constants into their use sites, so the extractor scans the
+`classes*.dex` string pools (URLs/JWTs/keys are directly readable) and falls back to a
+full string-pool dump when the class survives un-inlined.
 
 ## Limitations
 
-- **Supabase account login / cloud sync are degraded** in these builds: the real values
-  live in upstream's gitignored `local.properties`/`local.dev.properties`; this pipeline
-  ships **empty placeholders and does not harvest credentials**.
+- **Supabase account login / cloud sync work** in these builds: they bake in the same
+  public runtime values the official APK ships (harvested from its compiled
+  `BuildConfig`); only `SENTRY_DSN` is intentionally left empty.
 - The **desktop (NuvioDesktop) and phone (NuvioMobile) ports** of this patch series are
   **future work**; only the NuvioTV (Android) app is patched here.
 - The **usenet link-cache variant is covered by the refill** from patch `0001` (skip
