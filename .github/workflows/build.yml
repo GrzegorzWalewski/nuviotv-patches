@@ -175,9 +175,28 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK (preinstalled on the hosted runner)
         if: steps.resolve.outputs.skip != '1'
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          set -euo pipefail
+          # android-actions/setup-android@v3 is unusable here: it force-installs the
+          # legacy "tools" package, which Google removed from the SDK repository --
+          # sdkmanager exits 1 with "Failed to find package 'tools'". The ubuntu
+          # runner image ships the SDK preinstalled with licenses accepted, and
+          # Gradle/AGP auto-installs any missing platform/build-tools during the
+          # build, so we only verify the SDK and re-accept licenses defensively.
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          SDKM="$(command -v sdkmanager || true)"
+          if [ -z "$SDKM" ] && [ -n "${ANDROID_HOME:-}" ]; then
+            SDKM="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort | tail -n 1)"
+          fi
+          if [ -z "$SDKM" ]; then
+            echo "sdkmanager not found on PATH or under \$ANDROID_HOME/cmdline-tools" >&2
+            exit 1
+          fi
+          "$SDKM" --version
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
 
       - name: Generate local.properties and local.dev.properties
         if: steps.resolve.outputs.skip != '1'
