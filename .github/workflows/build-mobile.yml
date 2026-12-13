@@ -48,7 +48,11 @@ jobs:
           tag="$DISPATCH_TAG"
           if [ -z "$tag" ]; then
             echo "No tag dispatched: resolving latest non-draft release of $UPSTREAM_REPO (prereleases included)"
-            tag="$(gh api "repos/$UPSTREAM_REPO/releases" --paginate --jq '.[] | select(.draft == false) | .tag_name' | sort -V | tail -n 1)"
+            # Latest = newest PUBLISHED non-draft release (by published_at), not a version
+            # sort of tag names: sort -V ranks a "v0.2.0-alpha"-style tag above every
+            # "1.1.0-beta.*" (ASCII "v" > "1"), which resolved the legacy Expo-era
+            # v0.2.0-alpha release as "latest" and broke the parse (no iosApp/ there).
+            tag="$(gh api "repos/$UPSTREAM_REPO/releases" --paginate --jq '.[] | select(.draft == false) | [.published_at, .tag_name] | @tsv' | sort | tail -n 1 | cut -f2)"
           fi
           if [ -z "$tag" ]; then
             echo "No non-draft release found upstream; nothing to do" >&2
