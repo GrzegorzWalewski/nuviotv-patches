@@ -1,4 +1,4 @@
-From 8e3f76aafb0decac777e4378db68b43f11a3e1d8 Mon Sep 17 00:00:00 2001
+From b92463b55c224e91a3b97bd5a23215204fd02042 Mon Sep 17 00:00:00 2001
 From: Grzojda <grzojda@gmail.com>
 Date: Thu, 10 Dec 2026 12:28:19 +0100
 Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
@@ -7,7 +7,7 @@ Parse skipSegments from addon stream behaviorHints into StreamBehaviorHints.
 
 AddonSkipSegmentStore keeps raw segments in memory and resolves null/negative ends against playback duration (open-ended fallback when duration unknown).
 
-The internal player feeds them into the existing native skip path after the per-profile skipIntroEnabled gate; external players get them via resolveSkipSegmentsJson with addon priority over remote providers.
+The internal player feeds them into the existing native skip path after the per-profile skipIntroEnabled gate; external players get them via resolveSkipIntervals with addon priority over remote providers.
 ---
  .../player/ExternalPlayerLaunchCoordinator.kt |  11 ++
  .../player/PlayerScreenRuntimeEffects.kt      |  20 +++
@@ -23,22 +23,22 @@ The internal player feeds them into the existing native skip path after the per-
  create mode 100644 composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
 
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
-index 94cabea..9246988 100644
+index 0017ffb91..6f5af2c8f 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
-@@ -3,6 +3,8 @@ package com.nuvio.app.features.player
- import com.nuvio.app.features.downloads.DownloadSubtitles
+@@ -4,6 +4,8 @@ import com.nuvio.app.features.downloads.DownloadSubtitles
  import com.nuvio.app.features.player.skip.SkipInterval
  import com.nuvio.app.features.player.skip.SkipIntroRepository
+ import com.nuvio.app.features.player.skip.creditsStartSeconds
 +import com.nuvio.app.features.streams.AddonSkipSegmentStore
 +import com.nuvio.app.features.streams.toSkipIntervals
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -112,6 +114,15 @@ private suspend fun resolveSkipSegmentsJson(
+@@ -118,6 +120,15 @@ private suspend fun resolveSkipIntervals(
      episode: Int?,
      contentId: String?,
- ): String? {
+ ): List<SkipInterval>? {
 +    // Skip segments Stremio addons attach to stream rows take priority over the remote
 +    // providers. They live in memory only, so no timeout is needed; with none kept, the
 +    // providers below take over as before. The stream duration is not known here, so
@@ -46,16 +46,16 @@ index 94cabea..9246988 100644
 +    val addonIntervals = AddonSkipSegmentStore.lookup(type, videoId, contentId)
 +        ?.toSkipIntervals(durationSeconds = null)
 +        .orEmpty()
-+    if (addonIntervals.isNotEmpty()) return addonIntervals.toSkipSegmentsJson()
++    if (addonIntervals.isNotEmpty()) return addonIntervals
 +
      val imdbFromContent = contentId?.takeIf { it.startsWith("tt") }
      val intervals = skipResolveScope.async {
          withTimeoutOrNull(SkipSegmentResolveTimeoutMs) {
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
-index 86d23b2..5e8a5b2 100644
+index 7935fd308..0a428873f 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
-@@ -38,8 +38,10 @@ import com.nuvio.app.features.streams.BingeGroupCacheRepository
+@@ -39,8 +39,10 @@ import com.nuvio.app.features.streams.BingeGroupCacheRepository
  import com.nuvio.app.features.streams.StreamLinkCacheRepository
  import com.nuvio.app.features.debrid.DirectDebridPlayableResult
  import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
@@ -66,9 +66,9 @@ index 86d23b2..5e8a5b2 100644
  import com.nuvio.app.features.tracking.TrackingScrobbleAction
  import com.nuvio.app.features.usenet.UsenetPlayback
  import com.nuvio.app.features.watchprogress.WatchProgressRepository
-@@ -668,6 +670,24 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
-         val episode = activeEpisodeNumber
-         val vid = activeVideoId
+@@ -679,6 +681,24 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
+         }
+ 
          if (!playerSettingsUiState.skipIntroEnabled) return@LaunchedEffect
 +
 +        // Skip segments Stremio addons attached to the stream rows take priority over the
@@ -88,12 +88,12 @@ index 86d23b2..5e8a5b2 100644
 +            return@LaunchedEffect
 +        }
 +
-         if ((contentType ?: parentMetaType).equals("movie", ignoreCase = true)) {
+         if (isMovie) {
              val api = SkipIntroRepository.getMovieSkipIntervals(parentMetaId, vid)
              apiSkipIntervals = api
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
 new file mode 100644
-index 0000000..dbb0092
+index 000000000..dbb0092fa
 --- /dev/null
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
 @@ -0,0 +1,70 @@
@@ -169,7 +169,7 @@ index 0000000..dbb0092
 +}
 \ No newline at end of file
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
-index e8456a1..96eb86a 100644
+index e8456a128..96eb86ae1 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamModels.kt
 @@ -238,6 +238,21 @@ data class StreamBehaviorHints(
@@ -195,7 +195,7 @@ index e8456a1..96eb86a 100644
  
  data class StreamProxyHeaders(
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
-index 0965491..2175a47 100644
+index 09654918b..2175a4723 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
 @@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
@@ -241,7 +241,7 @@ index 0965491..2175a47 100644
          this[name] as? JsonObject
  
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
-index 04ab67a..f1d15ff 100644
+index 04ab67a0a..f1d15ff04 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamSearchSessions.kt
 @@ -256,6 +256,17 @@ private fun CoroutineScope.launchStreamSearchTasks(
@@ -264,7 +264,7 @@ index 04ab67a..f1d15ff 100644
                  },
 diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
 new file mode 100644
-index 0000000..3e83c80
+index 000000000..3e83c80a8
 --- /dev/null
 +++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
 @@ -0,0 +1,148 @@
@@ -419,7 +419,7 @@ index 0000000..3e83c80
 \ No newline at end of file
 diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
 new file mode 100644
-index 0000000..65d9a52
+index 000000000..65d9a5236
 --- /dev/null
 +++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
 @@ -0,0 +1,142 @@

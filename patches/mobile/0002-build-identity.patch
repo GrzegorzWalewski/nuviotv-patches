@@ -1,9 +1,9 @@
-From cc109845f3851bf325f92ad928b82647cc5105a2 Mon Sep 17 00:00:00 2001
+From abea174b3581531b65dd5640508744d3e63e83d2 Mon Sep 17 00:00:00 2001
 From: Grzojda <grzojda@gmail.com>
 Date: Thu, 10 Dec 2026 12:28:30 +0100
 Subject: [PATCH 2/2] build: separate identity, versioned versionCode, updater
 
-applicationIdSuffix .tvp on the full release flavor (installs beside official com.nuvio.app); versionCode = upstream*100+patchRevision (16401 > 164 on all four ABI outputs), versionName + " (patched)".
+applicationIdSuffix .tvp on the full release flavor (installs beside official com.nuvio.app); versionCode = upstream*100+patchRevision (16702 > 167 on all four ABI outputs), versionName + " (patched)".
 
 The in-app updater is repointed to GrzegorzWalewski/nuviotv-patches.
 ---
@@ -12,7 +12,7 @@ The in-app updater is repointed to GrzegorzWalewski/nuviotv-patches.
  2 files changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
-index af5f417..8c20eb3 100644
+index af5f4175f..cb7ff931e 100644
 --- a/androidApp/build.gradle.kts
 +++ b/androidApp/build.gradle.kts
 @@ -45,6 +45,11 @@ val releaseAppVersionName = providers.gradleProperty("nuvio.app.versionName").or
@@ -23,7 +23,7 @@ index af5f417..8c20eb3 100644
 +// strictly above the corresponding official one (upstream has no per-output versionCode logic,
 +// so all four ABI splits share defaultConfig.versionCode). Keep in sync with
 +// patches/mobile/REVISION.
-+val patchRevision = 1
++val patchRevision = 2
  val requestedTaskNames = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }
  val buildsReleaseApks = requestedTaskNames.any {
      it.startsWith("assemble", ignoreCase = true) && it.endsWith("Release", ignoreCase = true)
@@ -49,7 +49,7 @@ index af5f417..8c20eb3 100644
          create("playstore") {
              dimension = "distribution"
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
-index f90e8fe..0fd2bfe 100644
+index f90e8fed9..0fd2bfeab 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
 @@ -40,7 +40,9 @@ internal object AppUpdaterRepository {

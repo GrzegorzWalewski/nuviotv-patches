@@ -1,7 +1,7 @@
 # Patch series
 
 `git format-patch` mails, applied **in lexical order** with `git am --3way` on top of an
-upstream NuvioMobile release tag. Series basis: tag `1.1.0-beta.6` (HEAD `30f3990f`).
+upstream NuvioMobile release tag. Series basis: tag `1.1.0-beta.9` (HEAD `8f68717f`).
 `REVISION` holds the current patch revision; patch 0002 stamps it into `versionCode` in
 gradle as `upstream versionCode x 100 + revision`, so CI passes no version overrides.
 
@@ -16,7 +16,7 @@ the `AddonSkipSegmentStore`, and feed the native player skip path.
 
 - `applicationIdSuffix ".tvp"` — the patched build installs **beside** the official app
 - `versionCode` becomes `upstream versionCode x 100 + revision` in gradle
-  (`val patchRevision = 1`, kept in sync with this directory's `REVISION`); upstream
+  (`val patchRevision = 2`, kept in sync with this directory's `REVISION`); upstream
   versionCode itself comes from `iosApp/Configuration/Version.xcconfig`
   (`CURRENT_PROJECT_VERSION` — `androidApp/build.gradle.kts` carries no literal)
 - `versionName` gets a `" (patched)"` suffix
@@ -26,7 +26,7 @@ the `AddonSkipSegmentStore`, and feed the native player skip path.
 
 ## REVISION semantics
 
-`REVISION` is the patch-series revision (currently `1`). Patch 0002 carries the same
+`REVISION` is the patch-series revision (currently `2`). Patch 0002 carries the same
 value as a gradle literal — bump both together when the series is rebased; CI also
 reads `REVISION` for the release notes.
 

@@ -6,9 +6,9 @@ depth-1 clone of the upstream repo at the release tag) plus a `REVISION` file.
 
 | Directory  | Upstream                                           | Tag basis                                                  | Series                                                                    | REVISION |
 | ---------- | -------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------- | -------- |
-| `tv/`      | https://github.com/NuvioMedia/NuvioTV.git          | latest non-draft upstream release, or the dispatched tag  | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `2`      |
-| `mobile/`  | https://github.com/NuvioMedia/NuvioMobile.git      | same                                                       | lands next: `0001-addon-skip-segments.patch` + `0002-build-identity.patch` | `1`      |
-| `desktop/` | https://github.com/NuvioMedia/NuvioDesktop.git    | same                                                       | lands next: `0001-addon-skip-segments.patch` + `0002-build-identity.patch` | `1`      |
+| `tv/`      | https://github.com/NuvioMedia/NuvioTV.git          | latest non-draft upstream release, or the dispatched tag  | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `3`      |
+| `mobile/`  | https://github.com/NuvioMedia/NuvioMobile.git      | same                                                       | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `2`      |
+| `desktop/` | https://github.com/NuvioMedia/NuvioDesktop.git    | same                                                       | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `1`      |
 
 ## REVISION
 
@@ -20,8 +20,7 @@ depth-1 clone of the upstream repo at the release tag) plus a `REVISION` file.
 - **`desktop`:** the Windows MSI has no Android `versionCode`; `REVISION` only
   tracks the series itself — bump it whenever a patch changes.
 
-Per-target drift notes live in `patches/<target>/README.md`. `patches/tv/README.md`
-exists; the `mobile/` and `desktop/` ones land together with their patch series.
+Per-target drift notes live in `patches/<target>/README.md`.
 
 Credential, keystore and release policies are target-independent — see the root
 [`README.md`](../README.md).
