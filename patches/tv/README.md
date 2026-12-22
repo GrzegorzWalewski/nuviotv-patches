@@ -38,8 +38,10 @@ Stremio addons can attach skip segments to stream rows (`behaviorHints.skipSegme
   touching `versionName`
 - `GITHUB_OWNER`/`GITHUB_REPO` build config reads `-PnuvioGithubOwner`/`-PnuvioGithubRepo`
   (defaults `NuvioMedia`/`NuvioTV`), pointing the in-app updater at this repo's releases
-- `applicationIdSuffix ".tvp"` on the **FULL** flavor only — `com.nuvo.app` (playstore)
-  stays untouched so the patched build installs **beside** the official app
+- `applicationIdSuffix ".tvp"` on the **FULL** flavor only — the patched full build's
+  application id becomes `com.nuvio.tv.tvp` (upstream full flavor `com.nuvio.tv` +
+  `.tvp`), while `com.nuvo.app` (playstore) stays untouched so the patched build
+  installs **beside** the official app
 
 ## Upstream-drift hotspots
 

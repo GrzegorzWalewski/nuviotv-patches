@@ -59,13 +59,16 @@ Every target publishes under the **exact upstream tag**, release title **`<tag> 
   `GITHUB_OWNER`/`GITHUB_REPO` build config (`-PnuvioGithubOwner`/`-PnuvioGithubRepo`),
   mobile via its `AppUpdaterRepository` URL literal, and desktop via
   `AppUpdaterPlatform.desktop.kt`'s `releaseSource` (`GrzegorzWalewski/nuviotv-patches`).
+  Releases here are shared across targets, so the desktop updater scans the eligible
+  releases for one carrying a matching Windows MSI instead of only looking at the newest
+  one (a TV/mobile release on top of the list would otherwise hide a desktop update).
 - **Re-running a tag rebuilds the release in place** (the old release is deleted and
   recreated): re-install the APK/MSI manually.
 
 ## Installing — beside the official app
 
 Patch `0002` adds `applicationIdSuffix ".tvp"` to the **FULL** flavor only: the patched
-build lives at `com.nuvo.tv.tvp` (upstream's full flavor is `com.nuvo.tv`) while the
+build lives at `com.nuvio.tv.tvp` (upstream's full flavor is `com.nuvio.tv`) while the
 playstore flavor stays `com.nuvo.app`.
 The patched APK is also signed with a different key, so it installs **beside** the
 official app instead of replacing it.

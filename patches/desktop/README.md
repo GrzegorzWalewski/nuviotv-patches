@@ -12,8 +12,9 @@ player prefers them over IntroDB lookups. The segments land in the `StreamModels
 
 ## 0002-build-identity.patch — build identity for a patched distribution
 
-`composeApp/build.gradle.kts` (+18/-6) and `AppUpdaterPlatform.desktop.kt` (+4/-2),
-2 files changed (+22/-8):
+`composeApp/build.gradle.kts` (+18/-6), `AppUpdaterPlatform.desktop.kt` (+4/-2),
+`AppUpdaterRepository.kt` (+1/-6) and `AppUpdaterRepositoryTest.kt` (+25),
+4 files changed (+48/-14):
 
 - `packageName`/`menuGroup` become `NuvioP` — the patched build installs **beside** the
   official app
@@ -24,6 +25,13 @@ player prefers them over IntroDB lookups. The segments land in the `StreamModels
 - `AppUpdaterPlatform.desktop.kt`'s `releaseSource` is repointed to
   `GrzegorzWalewski`/`nuviotv-patches` so the in-app updater polls this repo's releases
   instead of upstream's (see *Updater note*)
+- `AppUpdaterRepository.kt`: `selectUpdate()` no longer stops at the newest
+  `ALL_RELEASES` release — it scans **all** eligible releases until one carries an asset
+  matching the desktop selector (`.msi`/`.exe`), because releases in the shared patch
+  repo may be TV/mobile-only
+- `AppUpdaterRepositoryTest.kt`: regression test for exactly that — a newest
+  TV/mobile-only release followed by an older desktop release must still resolve the
+  desktop release's MSI
 
 ## REVISION semantics
 
@@ -35,7 +43,10 @@ with the tv/mobile series and shows up in the release notes.
 
 The desktop app **does** have a Windows in-app updater (GitHub Releases, single
 `ALL_RELEASES` channel). The patched source points it at this repository; tags mirror
-upstream's exactly and the patched MSI matches the Windows asset selector. The
+upstream's exactly and the patched MSI matches the Windows asset selector. Because
+releases are shared across targets, the updater **skips releases without a matching
+desktop installer** and resolves the newest release that carries one — a fresh TV or
+mobile release on top of the list does not hide a pending desktop update. The
 `" (patched)"` display version still compares numerically through
 `VersionUtils.isRemoteNewerLegacy`, so the suffix does not block update detection.
 
@@ -52,6 +63,8 @@ published and the installed old build keeps working).
 - `ExternalPlayerLaunchCoordinator` — `resolveSkipSegmentsJson`
 - `composeApp/build.gradle.kts` — the `nativeDistributions` block
 - `AppUpdaterPlatform.desktop.kt` — the updater `releaseSource`
+- `AppUpdaterRepository.kt` — the shared-repo `ALL_RELEASES` release scan
+- `AppUpdaterRepositoryTest.kt` — the shared-repo updater regression test
 
 ## Known-good test task names
 

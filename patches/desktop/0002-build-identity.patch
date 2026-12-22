@@ -1,15 +1,18 @@
-From 40743c81c936854caf0ac4cb3128d939ea2826af Mon Sep 17 00:00:00 2001
+From 64f068e8760656a2f98b9dc0e873c8d91668bb6d Mon Sep 17 00:00:00 2001
 From: Grzojda <grzojda@gmail.com>
 Date: Thu, 10 Dec 2026 12:21:22 +0100
-Subject: [PATCH 2/2] build: separate Windows identity for side-by-side install
+Subject: [PATCH 2/2] build: separate Windows identity and point in-app updater
+ at patch repo
 
 packageName/menuGroup Nuvio -> NuvioP, new windowsMsiUpgradeUuid (9e44d579-6bdb-4955-b9d9-7d111ccb6774) so the MSI installs beside the official app instead of upgrading over it, NuvioP MSI output names, ' (patched)' display versionName (MSI ProductVersion stays x.y.z).
 
-The in-app updater's release source is repointed to GrzegorzWalewski/nuviotv-patches, so update checks and downloads come from this patch repo's releases instead of NuvioMedia/NuvioDesktop.
+The desktop in-app updater now queries GrzegorzWalewski/nuviotv-patches (instead of NuvioMedia/NuvioDesktop), so update checks and downloads use the patched releases under the same upstream tag/asset layout. It also skips shared-repository releases without a matching desktop MSI instead of stopping at the first release.
 ---
- composeApp/build.gradle.kts                   | 24 ++++++++++++++-----
+ composeApp/build.gradle.kts                   | 24 +++++++++++++-----
+ .../features/updater/AppUpdaterRepository.kt  |  7 +-----
+ .../updater/AppUpdaterRepositoryTest.kt       | 25 +++++++++++++++++++
  .../updater/AppUpdaterPlatform.desktop.kt     |  6 +++--
- 2 files changed, 22 insertions(+), 8 deletions(-)
+ 4 files changed, 48 insertions(+), 14 deletions(-)
 
 diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
 index 939c853..727f651 100644
@@ -74,8 +77,62 @@ index 939c853..727f651 100644
      val sourceMsi = defaultMsi.takeIf { it.exists() }
          ?: finalMsi.takeIf { it.exists() }
          ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
+index e172da3..fce734a 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt
+@@ -111,12 +111,7 @@ internal object AppUpdaterRepository {
+                 json.decodeFromString<List<GitHubReleaseDto>>(responseBody)
+         }
+         val eligibleReleases = ReleaseSelector.eligibleReleases(releases, channel)
+-        val releasesToCheck = if (channel == UpdateChannel.ALL_RELEASES) {
+-            eligibleReleases.take(1)
+-        } else {
+-            eligibleReleases
+-        }
+-        return releasesToCheck.firstNotNullOfOrNull { release ->
++        return eligibleReleases.firstNotNullOfOrNull { release ->
+             val asset = selectBestUpdateAsset(
+                 assets = release.assets.map { candidate ->
+                     AppUpdateAssetCandidate(
+diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/updater/AppUpdaterRepositoryTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/updater/AppUpdaterRepositoryTest.kt
+index 3acfcb3..aa033f1 100644
+--- a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/updater/AppUpdaterRepositoryTest.kt
++++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/updater/AppUpdaterRepositoryTest.kt
+@@ -92,6 +92,31 @@ class AppUpdaterRepositoryTest {
+         )
+     }
+ 
++    @Test
++    fun desktopSkipsReleasesWithoutADesktopInstallerInSharedPatchRepo() {
++        val response = """[
++            {"tag_name": "1.1.0-beta.10", "assets": [
++                {"name": "NuvioP-Android-arm64-v8a.apk", "browser_download_url": "https://example.com/app.apk"}]},
++            {"tag_name": "1.2.0-beta.8", "assets": [
++                {"name": "NuvioP-TV-arm64-v8a.apk", "browser_download_url": "https://example.com/tv.apk"}]},
++            {"tag_name": "0.1.44-beta", "assets": [
++                {"name": "NuvioP-Windows-x64-0.1.44-beta.patched.msi", "browser_download_url": "https://example.com/desktop.msi"}]}
++        ]"""
++
++        val update = AppUpdaterRepository.selectUpdate(
++            responseBody = response,
++            channel = UpdateChannel.ALL_RELEASES,
++            supportedAbis = emptyList(),
++            selector = AppUpdateAssetSelector(
++                fileExtensions = listOf(".msi", ".exe"),
++                preferredNameFragments = listOf("x64", "windows"),
++            ),
++        )
++
++        assertEquals("0.1.44-beta", update?.tag)
++        assertEquals("https://example.com/desktop.msi", update?.assetUrl)
++    }
++
+     private fun select(response: String, channel: UpdateChannel): AppUpdate? =
+         AppUpdaterRepository.selectUpdate(response, channel, listOf("arm64-v8a"))
+ }
 diff --git a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
-index 97f47f5..4403290 100644
+index 97f47f5..82c1394 100644
 --- a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
 +++ b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
 @@ -53,8 +53,10 @@ actual object AppUpdaterPlatform {
@@ -84,8 +141,8 @@ index 97f47f5..4403290 100644
      actual val releaseSource: AppUpdateReleaseSource = AppUpdateReleaseSource(
 -        owner = "NuvioMedia",
 -        repo = "NuvioDesktop",
-+        // Patched: the updater polls the patch repo's GitHub Releases instead of
-+        // the upstream NuvioMedia/NuvioDesktop repository.
++        // Patched: the updater polls the patch repository's releases (tags mirror
++        // upstream's exactly), so patched installs get patched updates.
 +        owner = "GrzegorzWalewski",
 +        repo = "nuviotv-patches",
          channelBranch = null,
