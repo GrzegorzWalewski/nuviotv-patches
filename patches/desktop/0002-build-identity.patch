@@ -1,15 +1,18 @@
-From a2f24132a14db8c31c5f39c85a76e88cbc91c6de Mon Sep 17 00:00:00 2001
+From 40743c81c936854caf0ac4cb3128d939ea2826af Mon Sep 17 00:00:00 2001
 From: Grzojda <grzojda@gmail.com>
 Date: Thu, 10 Dec 2026 12:21:22 +0100
 Subject: [PATCH 2/2] build: separate Windows identity for side-by-side install
 
 packageName/menuGroup Nuvio -> NuvioP, new windowsMsiUpgradeUuid (9e44d579-6bdb-4955-b9d9-7d111ccb6774) so the MSI installs beside the official app instead of upgrading over it, NuvioP MSI output names, ' (patched)' display versionName (MSI ProductVersion stays x.y.z).
+
+The in-app updater's release source is repointed to GrzegorzWalewski/nuviotv-patches, so update checks and downloads come from this patch repo's releases instead of NuvioMedia/NuvioDesktop.
 ---
- composeApp/build.gradle.kts | 24 ++++++++++++++++++------
- 1 file changed, 18 insertions(+), 6 deletions(-)
+ composeApp/build.gradle.kts                   | 24 ++++++++++++++-----
+ .../updater/AppUpdaterPlatform.desktop.kt     |  6 +++--
+ 2 files changed, 22 insertions(+), 8 deletions(-)
 
 diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
-index 9710d2a..6959085 100644
+index 939c853..727f651 100644
 --- a/composeApp/build.gradle.kts
 +++ b/composeApp/build.gradle.kts
 @@ -482,7 +482,14 @@ val desktopReleaseVersionCode = (
@@ -28,7 +31,7 @@ index 9710d2a..6959085 100644
  val iosDistribution = (
      providers.gradleProperty("nuvio.ios.distribution").orNull
          ?: System.getenv("NUVIO_IOS_DISTRIBUTION")
-@@ -564,7 +571,7 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
+@@ -565,7 +572,7 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
      localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties"))
      appVersionName.set(releaseAppVersionName)
      appVersionCode.set(releaseAppVersionCode)
@@ -37,7 +40,7 @@ index 9710d2a..6959085 100644
      desktopAppVersionCode.set(desktopReleaseVersionCode)
      supabaseUrl.set(runtimeConfigValue("NUVIO_SUPABASE_URL"))
      supabaseAnonKey.set(runtimeConfigValue("NUVIO_SUPABASE_ANON_KEY"))
-@@ -1403,7 +1410,9 @@ compose.desktop {
+@@ -1447,7 +1454,9 @@ compose.desktop {
  
          nativeDistributions {
              targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb, TargetFormat.Rpm, TargetFormat.AppImage)
@@ -48,7 +51,7 @@ index 9710d2a..6959085 100644
              packageVersion = desktopReleasePackageVersion
              vendor = "Nuvio Media"
              if (isMacHost) {
-@@ -1462,7 +1471,9 @@ compose.desktop {
+@@ -1506,7 +1515,9 @@ compose.desktop {
                  upgradeUuid = windowsMsiUpgradeUuid
                  shortcut = true
                  menu = true
@@ -59,7 +62,7 @@ index 9710d2a..6959085 100644
              }
              linux {
                  iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.png"))
-@@ -1542,8 +1553,9 @@ fun publishWindowsMsiOutput(release: Boolean) {
+@@ -1586,8 +1597,9 @@ fun publishWindowsMsiOutput(release: Boolean) {
  
      val distributionName = if (release) "main-release" else "main"
      val outputDir = layout.buildDirectory.dir("compose/binaries/$distributionName/msi").get().asFile
@@ -71,6 +74,23 @@ index 9710d2a..6959085 100644
      val sourceMsi = defaultMsi.takeIf { it.exists() }
          ?: finalMsi.takeIf { it.exists() }
          ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
+diff --git a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
+index 97f47f5..4403290 100644
+--- a/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
++++ b/composeApp/src/desktopMain/kotlin/com/nuvio/app/features/updater/AppUpdaterPlatform.desktop.kt
+@@ -53,8 +53,10 @@ actual object AppUpdaterPlatform {
+         get() = currentOs != DesktopUpdaterOs.UNKNOWN && linuxInstallMethod != LinuxInstallMethod.FLATPAK
+ 
+     actual val releaseSource: AppUpdateReleaseSource = AppUpdateReleaseSource(
+-        owner = "NuvioMedia",
+-        repo = "NuvioDesktop",
++        // Patched: the updater polls the patch repo's GitHub Releases instead of
++        // the upstream NuvioMedia/NuvioDesktop repository.
++        owner = "GrzegorzWalewski",
++        repo = "nuviotv-patches",
+         channelBranch = null,
+         includePrereleases = true,
+         userAgent = "NuvioDesktop",
 -- 
 2.45.1.windows.1
 

@@ -34,7 +34,7 @@ Stremio addons can attach skip segments to stream rows (`behaviorHints.skipSegme
 `app/build.gradle.kts` only, +10/-3:
 
 - `versionCode` becomes overridable via the `patchVersionCode` gradle property (fallback
-  `108700` = upstream `1087` x 100 + rev 0), so CI can raise it above upstream without
+  `108800` = upstream `1088` x 100 + rev 0), so CI can raise it above upstream without
   touching `versionName`
 - `GITHUB_OWNER`/`GITHUB_REPO` build config reads `-PnuvioGithubOwner`/`-PnuvioGithubRepo`
   (defaults `NuvioMedia`/`NuvioTV`), pointing the in-app updater at this repo's releases
@@ -45,8 +45,8 @@ Stremio addons can attach skip segments to stream rows (`behaviorHints.skipSegme
 
 These files change actively upstream; expect `git am --3way` to need a rebase here as
 upstream moves. When application fails in CI an issue is filed automatically — rebase
-the series in this repo, bump `REVISION`, and re-dispatch. Series basis: tag `1.2.0-beta.8`
-(HEAD `e52632387e4f3895beaa46cecb34d7741fa301d8`); CI applies them onto release tags, so drift is
+the series in this repo, bump `REVISION`, and re-dispatch. Series basis: tag `1.2.0-beta.9`
+(HEAD `7a344a8fba3ab136e3afb1d7795bf1bfbf189de7`); CI applies them onto release tags, so drift is
 expected and tolerated by design (the last good release stays published and the
 installed old build keeps working).
 

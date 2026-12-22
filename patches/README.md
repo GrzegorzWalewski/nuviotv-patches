@@ -6,9 +6,9 @@ depth-1 clone of the upstream repo at the release tag) plus a `REVISION` file.
 
 | Directory  | Upstream                                           | Tag basis                                                  | Series                                                                    | REVISION |
 | ---------- | -------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------- | -------- |
-| `tv/`      | https://github.com/NuvioMedia/NuvioTV.git          | latest non-draft upstream release, or the dispatched tag  | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `3`      |
+| `tv/`      | https://github.com/NuvioMedia/NuvioTV.git          | latest non-draft upstream release, or the dispatched tag  | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `4`      |
 | `mobile/`  | https://github.com/NuvioMedia/NuvioMobile.git      | same                                                       | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `2`      |
-| `desktop/` | https://github.com/NuvioMedia/NuvioDesktop.git    | same                                                       | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `1`      |
+| `desktop/` | https://github.com/NuvioMedia/NuvioDesktop.git    | same                                                       | `0001-addon-skip-segments.patch`, `0002-build-identity.patch`            | `2`      |
 
 ## REVISION
 

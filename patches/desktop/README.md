@@ -1,7 +1,7 @@
 # Patch series
 
 `git format-patch` mails, applied **in lexical order** with `git am --3way` on top of an
-upstream NuvioDesktop release tag. Series basis: tag `0.1.42-alpha` (HEAD `61ffbf9`).
+upstream NuvioDesktop release tag. Series basis: tag `0.1.44-beta` (HEAD `e0625970a7e5770780c90afb5daf435492607394`).
 
 ## 0001-addon-skip-segments.patch — read skip segments from the addon stream behaviorHints
 
@@ -12,23 +12,32 @@ player prefers them over IntroDB lookups. The segments land in the `StreamModels
 
 ## 0002-build-identity.patch — build identity for a patched distribution
 
+`composeApp/build.gradle.kts` (+18/-6) and `AppUpdaterPlatform.desktop.kt` (+4/-2),
+2 files changed (+22/-8):
+
 - `packageName`/`menuGroup` become `NuvioP` — the patched build installs **beside** the
   official app
 - new `windowsMsiUpgradeUuid` `9e44d579-6bdb-4955-b9d9-7d111ccb6774` (never collides
   with upstream's upgrade identity)
 - the MSI output name becomes `NuvioP`; the display version gets a `" (patched)"` suffix
 - the app JAR name is **not** changed (`composeApp-desktop-*.jar`, same as upstream CI)
+- `AppUpdaterPlatform.desktop.kt`'s `releaseSource` is repointed to
+  `GrzegorzWalewski`/`nuviotv-patches` so the in-app updater polls this repo's releases
+  instead of upstream's (see *Updater note*)
 
 ## REVISION semantics
 
-`REVISION` is the patch-series revision (currently `1`). The Windows MSI has no Android
+`REVISION` is the patch-series revision (currently `2`). The Windows MSI has no Android
 `versionCode`, so the revision is currently unused for the MSI — it is kept for symmetry
 with the tv/mobile series and shows up in the release notes.
 
 ## Updater note
 
-There is no Windows auto-updater: upstream ships zsync AppImage updates on Linux only,
-so the patched MSI never self-updates — installs are always by hand from the releases.
+The desktop app **does** have a Windows in-app updater (GitHub Releases, single
+`ALL_RELEASES` channel). The patched source points it at this repository; tags mirror
+upstream's exactly and the patched MSI matches the Windows asset selector. The
+`" (patched)"` display version still compares numerically through
+`VersionUtils.isRemoteNewerLegacy`, so the suffix does not block update detection.
 
 ## Upstream-drift hotspots
 
@@ -42,11 +51,12 @@ published and the installed old build keeps working).
 - `PlayerScreenRuntimeEffects` — the skip-segment fetch
 - `ExternalPlayerLaunchCoordinator` — `resolveSkipSegmentsJson`
 - `composeApp/build.gradle.kts` — the `nativeDistributions` block
+- `AppUpdaterPlatform.desktop.kt` — the updater `releaseSource`
 
 ## Known-good test task names
 
 `:composeApp:desktopTest --tests "com.nuvio.app.features.streams.AddonSkipSegmentStoreTest"`
-`--tests "com.nuvio.app.features.streams.AddonSkipSegmentsParsingTest"` — verified green
+`--tests "com.nuvio.app.features.streams.AddonSkipSegmentsParsingTest"` — last verified green
 against tag `0.1.42-alpha` (11 + 6 tests); no `-x` exclusions needed (the WebView2 SDK +
 LFS runtimes are present in CI).
 

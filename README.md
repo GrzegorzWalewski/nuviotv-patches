@@ -55,17 +55,20 @@ Every target publishes under the **exact upstream tag**, release title **`<tag> 
 - `versionName` stays untouched — the in-app updater compares versions against *this*
   repo's releases, so **release tags mirror upstream tags EXACTLY** (updater
   compatibility).
-- Patch `0002` redirects the updater's `GITHUB_OWNER`/`GITHUB_REPO` build config here
-  via `-PnuvioGithubOwner`/`-PnuvioGithubRepo` (per target).
+- Patch `0002` redirects each target's in-app updater at this repository: tv via the
+  `GITHUB_OWNER`/`GITHUB_REPO` build config (`-PnuvioGithubOwner`/`-PnuvioGithubRepo`),
+  mobile via its `AppUpdaterRepository` URL literal, and desktop via
+  `AppUpdaterPlatform.desktop.kt`'s `releaseSource` (`GrzegorzWalewski/nuviotv-patches`).
 - **Re-running a tag rebuilds the release in place** (the old release is deleted and
   recreated): re-install the APK/MSI manually.
 
 ## Installing — beside the official app
 
 Patch `0002` adds `applicationIdSuffix ".tvp"` to the **FULL** flavor only: the patched
-build lives at `com.nuvo.app.tvp` while the playstore flavor stays `com.nuvo.app`. The
-patched APK is also signed with a different key, so it installs **beside** the official
-app instead of replacing it.
+build lives at `com.nuvo.tv.tvp` (upstream's full flavor is `com.nuvo.tv`) while the
+playstore flavor stays `com.nuvo.app`.
+The patched APK is also signed with a different key, so it installs **beside** the
+official app instead of replacing it.
 
 The mobile target works the same way (patch `0002` gives the patched phone build its own
 application id, so it installs beside the official app); the desktop target ships a
@@ -134,8 +137,6 @@ full string-pool dump when the class survives un-inlined.
   `BuildConfig`); only `SENTRY_DSN` is intentionally left empty.
 - The **desktop** target builds **Windows x64 MSIs only** — macOS and Linux are
   deliberately not built.
-- The **mobile and desktop patch series land next** in `patches/mobile/` /
-  `patches/desktop/` (their `REVISION` files and build workflows are already in place).
 - The **usenet link-cache variant is covered by the refill** from patch `0001` (skip
   segments ride along in the cached link and refill the store on replay).
 
