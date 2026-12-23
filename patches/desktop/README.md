@@ -33,9 +33,23 @@ player prefers them over IntroDB lookups. The segments land in the `StreamModels
   TV/mobile-only release followed by an older desktop release must still resolve the
   desktop release's MSI
 
+## 0003-installer-identity.patch — accept the NuvioP installer identity in MSI preparation
+
+Upstream's `prepare-msi.ps1` (untouched by 0001/0002) hardcodes the official identity in
+two places, so `:composeApp:packageReleaseMsi` fails against the 0002 build identity:
+
+- the `UpgradeCode` assert expected upstream's `{395990EE-9B8A-3548-922C-E7A23A495B8D}`
+  while the patched MSI ships the 0002 `windowsMsiUpgradeUuid` `9e44d579-6bdb-4955-b9d9-7d111ccb6774`
+  — desktop rebuild run 51278651703 aborted with exit code 1 on upstream `0.1.45-beta`
+- the `RejectSharedFolder` custom action only accepted an install dir containing `\Nuvio\`
+  and pointed the user at the official folder — with the patched default
+  `C:\Program Files\NuvioP` every NuvioP install would have been rejected at install time
+
+Both now accept the NuvioP identity; every other safety check in the script is untouched.
+
 ## REVISION semantics
 
-`REVISION` is the patch-series revision (currently `3`). The Windows MSI has no Android
+`REVISION` is the patch-series revision (currently `4`). The Windows MSI has no Android
 `versionCode`, so the revision is currently unused for the MSI — it is kept for symmetry
 with the tv/mobile series and shows up in the release notes.
 

@@ -1,0 +1,41 @@
+From 62946ad3d7630ca71953ceab49a7160d810baf06 Mon Sep 17 00:00:00 2001
+From: Grzojda <grzojda@gmail.com>
+Date: Wed, 23 Dec 2026 08:55:59 +0100
+Subject: [PATCH] build: accept NuvioP installer identity in MSI preparation
+
+The UpgradeCode safety assert expected upstream's {395990EE-9B8A-3548-922C-E7A23A495B8D} while the patched build ships the 0002 upgrade uuid 9e44d579-6bdb-4955-b9d9-7d111ccb6774, so packageReleaseMsi aborted on 0.1.45-beta. The RejectSharedFolder guard only accepted an install dir containing \Nuvio\ and pointed the user at the official folder, which would reject the patched C:\Program Files\NuvioP default. Both now accept the NuvioP identity; every other safety check in the script is untouched.
+---
+ .../native/windows/installer/prepare-msi.ps1           | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/composeApp/src/desktopMain/native/windows/installer/prepare-msi.ps1 b/composeApp/src/desktopMain/native/windows/installer/prepare-msi.ps1
+index 7f359ed..be5bf03 100644
+--- a/composeApp/src/desktopMain/native/windows/installer/prepare-msi.ps1
++++ b/composeApp/src/desktopMain/native/windows/installer/prepare-msi.ps1
+@@ -31,7 +31,9 @@ function Assert-Value($Sql, $Expected) {
+     }
+ }
+ 
+-Assert-Value 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode''' '{395990EE-9B8A-3548-922C-E7A23A495B8D}'
++# Patched: NuvioP uses its own upgrade identity (build.gradle.kts windowsMsiUpgradeUuid
++# 9e44d579-6bdb-4955-b9d9-7d111ccb6774); upstream ships 395990EE-9B8A-3548-922C-E7A23A495B8D here.
++Assert-Value 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode''' '{9E44D579-6BDB-4955-B9D9-7D111CCB6774}'
+ Assert-Value 'SELECT `Property` FROM `WixRemoveFolderEx`' 'RM_RF48431AECBD69377EA800D62616352F20'
+ Assert-Value 'SELECT `Action` FROM `CustomAction` WHERE `Source` = ''WixCA''' 'WixRemoveFoldersEx'
+ Assert-Value 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''InstallInitialize''' '1500'
+@@ -60,8 +62,10 @@ Invoke-Query 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequ
+ Invoke-Query 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''InstallExecute'', ''NOT Installed'', 1520)'
+ Invoke-Query 'UPDATE `InstallExecuteSequence` SET `Sequence` = 1530, `Condition` = ''NOT Installed'' WHERE `Action` = ''RemoveExistingProducts'''
+ 
+-Invoke-Query 'INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES (''RejectSharedFolder'', 19, ''Choose a dedicated folder named Nuvio, for example C:\Program Files\Nuvio.'')'
+-Invoke-Query 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''RejectSharedFolder'', ''NOT Installed AND NOT (INSTALLDIR ~>> "\Nuvio\")'', 1390)'
++# Patched: the NuvioP install dir is C:\Program Files\NuvioP, so the guard must accept
++# \NuvioP\ and point the user at the NuvioP folder.
++Invoke-Query 'INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES (''RejectSharedFolder'', 19, ''Choose a dedicated folder named NuvioP, for example C:\Program Files\NuvioP.'')'
++Invoke-Query 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''RejectSharedFolder'', ''NOT Installed AND NOT (INSTALLDIR ~>> "\NuvioP\")'', 1390)'
+ 
+ Assert-Value 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveExistingProducts''' '1530'
+ if ((Invoke-Query 'SELECT `Action` FROM `InstallExecuteSequence`' | Where-Object { $_ -match 'RemoveFoldersEx' }) -or
+-- 
+2.45.1.windows.1
+
