@@ -1,7 +1,7 @@
 # Patch series
 
 `git format-patch` mails, applied **in lexical order** with `git am --3way` on top of an
-upstream NuvioDesktop release tag. Series basis: tag `0.1.44-beta` (HEAD `e0625970a7e5770780c90afb5daf435492607394`).
+upstream NuvioDesktop release tag. Series basis: tag `0.1.45-beta` (HEAD `1d282e566d35438e20906bf5e71ac8cabef03797`).
 
 ## 0001-addon-skip-segments.patch — read skip segments from the addon stream behaviorHints
 
@@ -35,7 +35,7 @@ player prefers them over IntroDB lookups. The segments land in the `StreamModels
 
 ## REVISION semantics
 
-`REVISION` is the patch-series revision (currently `2`). The Windows MSI has no Android
+`REVISION` is the patch-series revision (currently `3`). The Windows MSI has no Android
 `versionCode`, so the revision is currently unused for the MSI — it is kept for symmetry
 with the tv/mobile series and shows up in the release notes.
 

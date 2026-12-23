@@ -1,4 +1,4 @@
-From 1fc98bcd2a30f05f74dd7ad2cc3a4d05685e81d7 Mon Sep 17 00:00:00 2001
+From c61f4e9b1891ff1e94ef900649118bb970463453 Mon Sep 17 00:00:00 2001
 From: Grzojda <grzojda@gmail.com>
 Date: Thu, 10 Dec 2026 12:21:19 +0100
 Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
@@ -6,34 +6,34 @@ Subject: [PATCH 1/2] feat: read skip segments from addon stream behaviorHints
 parse skipSegments from addon stream behaviorHints into StreamBehaviorHints, resolve null/negative ends against stream duration in AddonSkipSegmentStore, feed addon segments into the existing skip engine (internal player + external coordinator) alongside IntroDB.
 ---
  .../player/ExternalPlayerLaunchCoordinator.kt |  13 ++
- .../player/PlayerScreenRuntimeEffects.kt      |  16 ++
+ .../player/PlayerScreenRuntimeEffects.kt      |  19 ++
  .../features/streams/AddonSkipSegmentStore.kt |  87 +++++++
  .../app/features/streams/StreamModels.kt      |  14 ++
  .../app/features/streams/StreamParser.kt      |  24 ++
  .../features/streams/StreamSearchSessions.kt  |  11 +
  .../streams/AddonSkipSegmentStoreTest.kt      | 216 ++++++++++++++++++
  .../streams/AddonSkipSegmentsParsingTest.kt   | 171 ++++++++++++++
- 8 files changed, 552 insertions(+)
+ 8 files changed, 555 insertions(+)
  create mode 100644 composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
  create mode 100644 composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStoreTest.kt
  create mode 100644 composeApp/src/commonTest/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentsParsingTest.kt
 
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
-index 94cabea..05184b8 100644
+index 0017ffb..134f8d2 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/ExternalPlayerLaunchCoordinator.kt
-@@ -3,6 +3,7 @@ package com.nuvio.app.features.player
- import com.nuvio.app.features.downloads.DownloadSubtitles
+@@ -4,6 +4,7 @@ import com.nuvio.app.features.downloads.DownloadSubtitles
  import com.nuvio.app.features.player.skip.SkipInterval
  import com.nuvio.app.features.player.skip.SkipIntroRepository
+ import com.nuvio.app.features.player.skip.creditsStartSeconds
 +import com.nuvio.app.features.streams.AddonSkipSegmentStore
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -112,6 +113,18 @@ private suspend fun resolveSkipSegmentsJson(
+@@ -118,6 +119,18 @@ private suspend fun resolveSkipIntervals(
      episode: Int?,
      contentId: String?,
- ): String? {
+ ): List<SkipInterval>? {
 +    // Skip segments Stremio addons attach to stream rows take priority over the network
 +    // providers. They live in memory only, so no timeout is needed; with none kept, the
 +    // providers below take over as before. Without a stream duration a null end stretches to
@@ -44,16 +44,16 @@ index 94cabea..05184b8 100644
 +        videoId = videoId,
 +        contentId = contentId,
 +        durationSeconds = null,
-+    )?.takeIf { it.isNotEmpty() }?.let { return it.toSkipSegmentsJson() }
++    )?.takeIf { it.isNotEmpty() }?.let { return it }
 +
      val imdbFromContent = contentId?.takeIf { it.startsWith("tt") }
      val intervals = skipResolveScope.async {
          withTimeoutOrNull(SkipSegmentResolveTimeoutMs) {
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
-index 26dfda6..90c825f 100644
+index 956a6e7..2b0c25f 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/player/PlayerScreenRuntimeEffects.kt
-@@ -39,6 +39,7 @@ import com.nuvio.app.features.player.skip.internalSkipAction
+@@ -43,6 +43,7 @@ import com.nuvio.app.features.player.skip.internalSkipAction
  import com.nuvio.app.features.player.skip.intervalsAtSeekPositions
  import com.nuvio.app.features.servers.ServerPlayback
  import com.nuvio.app.features.servers.ServerStreams
@@ -61,9 +61,9 @@ index 26dfda6..90c825f 100644
  import com.nuvio.app.features.streams.BingeGroupCacheRepository
  import com.nuvio.app.features.streams.StreamLinkCacheRepository
  import com.nuvio.app.features.debrid.DirectDebridPlayableResult
-@@ -690,6 +691,21 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
- 
-         if (!playerSettingsUiState.skipIntroEnabled) return@LaunchedEffect
+@@ -708,6 +709,24 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
+         nextEpisodeCardDismissed = false
+         cancelNextEpisodeAutoPlay()
  
 +        // Skip segments Stremio addons attach to stream rows take priority over the network
 +        // providers below. They live in memory only, so no timeout is needed; with none kept,
@@ -75,14 +75,17 @@ index 26dfda6..90c825f 100644
 +            durationSeconds = playbackSnapshot.durationMs.takeIf { it > 0L }?.let { it / 1000.0 },
 +        )
 +        if (!addonSkipIntervals.isNullOrEmpty()) {
-+            apiSkipIntervals = addonSkipIntervals
-+            recomputeMergedSkipIntervals()
++            contentEndIntervals = addonSkipIntervals
++            if (playerSettingsUiState.skipIntroEnabled) {
++                apiSkipIntervals = addonSkipIntervals
++                recomputeMergedSkipIntervals()
++            }
 +            return@LaunchedEffect
 +        }
 +
-         if ((contentType ?: parentMetaType).equals("movie", ignoreCase = true)) {
-             val api = SkipIntroRepository.getMovieSkipIntervals(parentMetaId, activeVideoId)
-             apiSkipIntervals = api
+         if (isNetworkOffline()) return@LaunchedEffect
+         val intervals = withTimeoutOrNull(SKIP_INTERVAL_RESOLVE_TIMEOUT_MS) {
+             resolvePlaybackIntervals()
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/AddonSkipSegmentStore.kt
 new file mode 100644
 index 0000000..54ab38e
@@ -210,7 +213,7 @@ index e8456a1..d6fd588 100644
  
  data class StreamProxyHeaders(
 diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
-index d62b4f0..0d333a1 100644
+index 0965491..2254eca 100644
 --- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
 +++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/streams/StreamParser.kt
 @@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
@@ -221,7 +224,7 @@ index d62b4f0..0d333a1 100644
  import kotlinx.serialization.json.intOrNull
  import kotlinx.serialization.json.jsonObject
  import kotlinx.serialization.json.jsonPrimitive
-@@ -66,6 +67,7 @@ object StreamParser {
+@@ -67,6 +68,7 @@ object StreamParser {
                      filename = hintsObj?.string("filename"),
                      proxyHeaders = proxyHeaders,
                      clearKeys = hintsObj?.get("clearKeys").toStreamClearKeys(),
@@ -229,7 +232,7 @@ index d62b4f0..0d333a1 100644
                  ),
              )
          }
-@@ -84,6 +86,11 @@ object StreamParser {
+@@ -100,6 +102,11 @@ object StreamParser {
              primitive.longOrNull ?: primitive.contentOrNull?.toLongOrNull()
          }
  
@@ -241,7 +244,7 @@ index d62b4f0..0d333a1 100644
      private fun JsonObject.boolean(name: String): Boolean? =
          this[name]?.jsonPrimitive?.booleanOrNull
  
-@@ -107,6 +114,23 @@ object StreamParser {
+@@ -123,6 +130,23 @@ object StreamParser {
                  ?.let { key to it }
          }.toMap()
  
